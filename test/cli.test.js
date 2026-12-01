@@ -11,6 +11,7 @@ const os = require('os');
 const path = require('path');
 const {
   extractMentions,
+  isEmailAt,
   resolveMentions,
   pickConversation,
   makeNotifyText,
@@ -51,6 +52,21 @@ test('extractMentions: 标签 # 后的 @ 不误判为正文标签冲突', () => 
 
 test('extractMentions: 邮箱地址不提取', () => {
   assert.deepStrictEqual(extractMentions('发到 test@example.com 抄送'), []);
+});
+
+test('extractMentions: 紧贴文字输入 @ 也算提及（用户 2026-12-01 要求）', () => {
+  // 不再要求 @ 前独立成词：中文正文写着突然 @ 人不必先打空格
+  assert.deepStrictEqual(extractMentions('讨论@Pitt 定一下'), [{ raw: '@Pitt', name: 'Pitt' }]);
+  assert.deepStrictEqual(extractMentions('今天想找@施展 确认'), [{ raw: '@施展', name: '施展' }]);
+  assert.deepStrictEqual(extractMentions('hi@Pitt 看下'), [{ raw: '@Pitt', name: 'Pitt' }]);
+});
+
+test('isEmailAt: 只认 name.tld 形态（邮箱与紧贴 @ 的判据）', () => {
+  assert.strictEqual(isEmailAt('a@b.com', 1), true);
+  assert.strictEqual(isEmailAt('发到 test@example.com', 7), true);
+  assert.strictEqual(isEmailAt('hi@Pitt', 2), false);
+  assert.strictEqual(isEmailAt('你好@张三', 2), false);
+  assert.strictEqual(isEmailAt('@Pitt', 0), false);
 });
 
 test('extractMentions: 空白/标点中断昵称', () => {

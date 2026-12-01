@@ -876,6 +876,26 @@ const QR_SAMPLE = [
           await wait(120);
           out.atClosedAfterEsc = atBox.classList.contains('hidden');
         }
+        // 紧贴前面文字直接输入 @ 也要弹下拉（用户 2026-12-01 要求：此前必须先打空格才触发）
+        composerEl.innerHTML = '';
+        composerEl.focus();
+        const selA = window.getSelection();
+        const rangeA = document.createRange();
+        rangeA.selectNodeContents(composerEl);
+        rangeA.collapse(false);
+        selA.removeAllRanges();
+        selA.addRange(rangeA);
+        document.execCommand('insertText', false, '紧贴文字');
+        document.execCommand('insertText', false, '@');
+        await wait(400);
+        const atBoxA = document.querySelector('.tag-suggest.at-suggest');
+        out.atAdjacentShown = !!(atBoxA && !atBoxA.classList.contains('hidden'));
+        out.atAdjacentItems = atBoxA ? atBoxA.querySelectorAll('.tag-suggest-item').length : 0;
+        out.atAdjacentText = (composerEl.textContent || '').slice(-8);
+        // 关闭浮层，避免影响后续
+        composerEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await wait(120);
+
         // 清空输入框，避免影响后续
         composerEl.innerHTML = '';
 
@@ -1320,6 +1340,8 @@ const QR_SAMPLE = [
       c123: !editReAt.err && editReAt.cleaned === true,
       // 场景有效性：编辑前正文就已含 @测试联系人（纯文本 diff 会判成「没新增」→ 旧逻辑漏发）
       c124: editReAt.beforeHasAt === true && editReAt.itemName === '测试联系人',
+      // 紧贴前面文字直接输入 @ 也弹下拉（用户 2026-12-01 要求，此前必须先打空格）
+      c125: atResult.atAdjacentShown === true && atResult.atAdjacentItems > 0,
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
     if (failed.length) console.log('SMOKE_FAILED=' + JSON.stringify(failed));

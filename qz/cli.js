@@ -786,15 +786,32 @@ function sortContactsByLastActive(contacts, lastActiveByUid) {
   return withTs.concat(withoutTs);
 }
 
-/** 提取正文中的 @提及：昵称字符集为 中文/字母/数字/下划线/连字符；@ 前必须独立成词（避免 a@b 邮箱误提） */
+/**
+ * 该位置的 @ 是否属于邮箱地址（a@b.com / test@example.com）。
+ * 判据：@ 前紧跟邮箱本地部分字符，且 @ 后是 name.tld。
+ */
+const EMAIL_LOCAL_RE = /[A-Za-z0-9._%+-]/;
+const EMAIL_DOMAIN_RE = /^[A-Za-z0-9_-]+\.[A-Za-z]{2,}/;
+function isEmailAt(text, atIndex) {
+  if (typeof text !== 'string' || typeof atIndex !== 'number' || atIndex < 0) return false;
+  const prev = atIndex > 0 ? text.charAt(atIndex - 1) : '';
+  if (!prev || !EMAIL_LOCAL_RE.test(prev)) return false;
+  return EMAIL_DOMAIN_RE.test(text.slice(atIndex + 1));
+}
+
+/**
+ * 提取正文中的 @提及：昵称字符集为 中文/字母/数字/下划线/连字符。
+ * 不要求 @ 前独立成词（用户 2026-12-01 要求紧贴文字也能 @，如「讨论@Pitt」）。
+ * 唯一例外是邮箱地址：a@b.com 里的 @ 不算提及，否则会拿域名当昵称去匹配联系人甚至误发私信。
+ * 规则必须与 renderer/atsuggest.js 的 mentionNamesIn 保持一致（两处单测覆盖同一组 case）。
+ */
 function extractMentions(text) {
   if (typeof text !== 'string') return [];
   const out = [];
   const re = /@([\u4e00-\u9fa5A-Za-z0-9_-]+)/g;
   let m;
   while ((m = re.exec(text))) {
-    const prev = m.index > 0 ? text.charAt(m.index - 1) : '';
-    if (prev && /[\u4e00-\u9fa5A-Za-z0-9_-]/.test(prev)) continue; // @ 前紧贴昵称字符（邮箱等）
+    if (isEmailAt(text, m.index)) continue;
     out.push({ raw: m[0], name: m[1] });
   }
   return out;
@@ -900,6 +917,7 @@ function makeNotifyText(senderName, text, pageUrl) {
 module.exports = {
   QzCli,
   extractMentions,
+  isEmailAt,
   resolveMentions,
   pickConversation,
   makeNotifyText,

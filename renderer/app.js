@@ -2182,20 +2182,11 @@
   }
 
   /**
-   * 正文里的 @昵称（与 qz/cli.js extractMentions 同一套规则：@ 前必须独立成词，避免邮箱误判）。
+   * 正文里的 @昵称（与 renderer/atsuggest.js mentionNamesIn 同一套规则）。
    * 仅用于渲染层判断「有没有 @ 人」/「编辑时是否新增了 @ 人」。
    */
   function atNamesIn(text) {
-    const s = String(text == null ? '' : text);
-    const out = [];
-    const re = /@([\u4e00-\u9fa5A-Za-z0-9_-]+)/g;
-    let m;
-    while ((m = re.exec(s))) {
-      const prev = m.index > 0 ? s.charAt(m.index - 1) : '';
-      if (prev && /[\u4e00-\u9fa5A-Za-z0-9_-]/.test(prev)) continue;
-      out.push(m[1]);
-    }
-    return out;
+    return window.AtSuggester.mentionNamesIn(String(text == null ? '' : text));
   }
 
   /**

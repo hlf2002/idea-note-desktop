@@ -6,7 +6,7 @@
 
 const test = require('node:test');
 const assert = require('node:assert');
-const { detectAtQuery, filterContacts, limitContacts, linkTypeLabel, invalidateAll } = require('../renderer/atsuggest');
+const { detectAtQuery, filterContacts, limitContacts, linkTypeLabel, invalidateAll, mentionNamesIn, isEmailAt } = require('../renderer/atsuggest');
 
 // ============ detectAtQuery ============
 test('detectAtQuery: 行首 @ 后中文昵称', () => {
@@ -21,13 +21,15 @@ test('detectAtQuery: 刚输入 @ 显示全部', () => {
   assert.deepStrictEqual(detectAtQuery('你好 @', 4), { query: '', start: 3 });
 });
 
-test('detectAtQuery: 邮箱 a@b 不误判', () => {
-  assert.strictEqual(detectAtQuery('a@b.com', 5), null);
+test('detectAtQuery: 邮箱 a@b 也进入输入态（紧贴文字即可触发，邮箱误弹是有意接受）', () => {
+  assert.deepStrictEqual(detectAtQuery('a@b.com', 5), { query: 'b.c', start: 1 });
 });
 
-test('detectAtQuery: 行中间连续字符前的 @ 不误判', () => {
-  // @ 前紧贴中文（"讨论@Pitt"）不算提及
-  assert.strictEqual(detectAtQuery('讨论@Pitt', 8), null);
+test('detectAtQuery: 紧贴中文文字直接输入 @ 也触发（用户 2026-12-01 要求）', () => {
+  // 「讨论@Pitt」不再被当成邮箱而拒绝；用户不必先敲空格
+  assert.deepStrictEqual(detectAtQuery('讨论@Pitt', 7), { query: 'Pitt', start: 2 });
+  assert.deepStrictEqual(detectAtQuery('你好@', 3), { query: '', start: 2 });
+  assert.deepStrictEqual(detectAtQuery('今天想找@施展确认', 7), { query: '施展', start: 4 });
 });
 
 test('detectAtQuery: 标签后空格 @ 仍可触发（@ 独立成词）', () => {
@@ -44,6 +46,31 @@ test('detectAtQuery: 光标在 @ 输入态之外不触发', () => {
 test('detectAtQuery: 中文标点中断 @ 输入态', () => {
   // "今天 @施展。" 光标停在句号后：不再处于输入态
   assert.strictEqual(detectAtQuery('今天 @施展。', 7), null);
+});
+
+// ============ mentionNamesIn / isEmailAt（与 qz/cli.js extractMentions 同一套规则） ============
+test('mentionNamesIn: 紧贴文字也算提及', () => {
+  assert.deepStrictEqual(mentionNamesIn('讨论@Pitt 定一下'), ['Pitt']);
+  assert.deepStrictEqual(mentionNamesIn('@施展 你好'), ['施展']);
+  assert.deepStrictEqual(mentionNamesIn('hi@Pitt 看下'), ['Pitt']);
+});
+
+test('mentionNamesIn: 邮箱地址不算提及', () => {
+  assert.deepStrictEqual(mentionNamesIn('邮件 a@b.com 不算'), []);
+  assert.deepStrictEqual(mentionNamesIn('发到 test@example.com 抄送'), []);
+});
+
+test('mentionNamesIn: 空白/标点分隔、非字符串', () => {
+  assert.deepStrictEqual(mentionNamesIn('@a 和 @b 还有 @a'), ['a', 'b', 'a']);
+  assert.deepStrictEqual(mentionNamesIn('@a，你好'), ['a']);
+  assert.deepStrictEqual(mentionNamesIn(null), []);
+});
+
+test('isEmailAt: 只认 name.tld 形态', () => {
+  assert.strictEqual(isEmailAt('a@b.com', 1), true);
+  assert.strictEqual(isEmailAt('hi@Pitt', 2), false);
+  assert.strictEqual(isEmailAt('你好@张三', 2), false);
+  assert.strictEqual(isEmailAt('@Pitt', 0), false);
 });
 
 // ============ filterContacts ============

@@ -31,6 +31,45 @@
   /** @ 输入态的边界字符：空白 / @ / #（# 留给标签）+ 常见中文标点（输入态在标点处中断） */
   var BOUND_RE = /[\s@#，。！？、；：""''()【】《》]/;
 
+  /**
+   * 邮箱形态判定：`@` 前紧跟邮箱本地部分字符，且 `@` 后是 `name.tld`。
+   * 只在「提取正文里的 @昵称」时使用（避免把邮箱地址发给联系人）；
+   * 联想下拉不设这条限制——用户要求紧贴文字输入 @ 也要弹（2026-12-01）。
+   */
+  var EMAIL_LOCAL_RE = /[A-Za-z0-9._%+-]/;
+  var EMAIL_DOMAIN_RE = /^[A-Za-z0-9_-]+\.[A-Za-z]{2,}/;
+
+  /**
+   * 该位置的 @ 是否属于邮箱地址。
+   * @param {string} text
+   * @param {number} atIndex @ 的偏移
+   * @returns {boolean}
+   */
+  function isEmailAt(text, atIndex) {
+    if (typeof text !== 'string' || typeof atIndex !== 'number' || atIndex < 0) return false;
+    var prev = atIndex > 0 ? text.charAt(atIndex - 1) : '';
+    if (!prev || !EMAIL_LOCAL_RE.test(prev)) return false;
+    return EMAIL_DOMAIN_RE.test(text.slice(atIndex + 1));
+  }
+
+  /**
+   * 正文里的 @昵称（与 qz/cli.js extractMentions 同一套规则）。
+   * 用于渲染层判断「有没有 @ 人」/「编辑时是否新增了 @ 人」。
+   * @param {string} text
+   * @returns {string[]} 昵称片段（按出现顺序，可重复）
+   */
+  function mentionNamesIn(text) {
+    if (typeof text !== 'string') return [];
+    var out = [];
+    var re = /@([\u4e00-\u9fa5A-Za-z0-9_-]+)/g;
+    var m;
+    while ((m = re.exec(text))) {
+      if (isEmailAt(text, m.index)) continue;
+      out.push(m[1]);
+    }
+    return out;
+  }
+
   /** @ 下拉限制：菜单项最多 20 条；浮层可见高度最多 10 行（超出滚动） */
   var MAX_ITEMS = 20;
   var MAX_VISIBLE_ROWS = 10;
@@ -38,8 +77,12 @@
   var ROW_HEIGHT_FALLBACK = 33;
 
   /**
-   * 检测光标是否处于「@ 输入态」：光标前最近的 @ 与光标之间只有非边界字符，
-   * 且 @ 前是行首 / 空白 / 标点（避免把 a@b 邮箱误判为提及）。
+   * 检测光标是否处于「@ 输入态」：光标前最近的 @ 与光标之间只有非边界字符。
+   *
+   * 不校验 @ 前一个字符（用户 2026-12-01 明确要求）：中文正文里写着突然想 @ 人，
+   * 不该被迫先敲一个空格。「你好@」「讨论@Pitt」都算 @ 输入态。
+   * 邮箱 a@b.com 打到一半也会弹一次下拉，这是有意接受的代价——多看一个浮层无害，
+   * 而通知阶段仍由 isEmailAt/mentionNamesIn 挡掉邮箱，不会误发私信。
    * @param {string} text 原始逻辑文本（未 cleanText，偏移与光标一致）
    * @param {number} offset 光标偏移
    * @returns {{query: string, start: number} | null} query=已输入的昵称片段（可为空串），start=@ 的位置
@@ -47,11 +90,9 @@
   function detectAtQuery(text, offset) {
     if (typeof text !== 'string' || typeof offset !== 'number' || offset <= 0) return null;
     var i = offset - 1;
-    // 从光标往前扫过昵称字符（非边界）
+    // 从光标往前扫过昵称字符（非边界），停在 @ 上
     while (i >= 0 && !BOUND_RE.test(text.charAt(i))) i--;
     if (i < 0 || text.charAt(i) !== '@') return null;
-    // @ 前紧贴非边界字符（如 a@b 的邮箱）不算提及
-    if (i > 0 && !BOUND_RE.test(text.charAt(i - 1))) return null;
     var query = text.slice(i + 1, offset);
     return { query: query, start: i };
   }
@@ -389,6 +430,8 @@
 
   return {
     detectAtQuery: detectAtQuery,
+    isEmailAt: isEmailAt,
+    mentionNamesIn: mentionNamesIn,
     filterContacts: filterContacts,
     limitContacts: limitContacts,
     linkTypeLabel: linkTypeLabel,
