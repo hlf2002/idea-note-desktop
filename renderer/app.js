@@ -871,8 +871,11 @@
       const detachTagSuggester = window.TagSuggester.attach(composer, {
         getTags: () => window.Tags.countByMemos(state.memos).map((t) => t.name)
       });
-      // @联系人联想：编辑卡片与顶部输入框行为一致（此前只挂了标签联想，编辑态无法 @ 人）
-      const detachAtSuggester = window.AtSuggester.attach(composer, makeAtSuggesterOptions());
+      // @联系人联想：编辑卡片与顶部输入框行为一致（此前只挂了标签联想，编辑态无法 @ 人）。
+      // pickedInEdit 记录本次编辑里通过下拉明确选中的人：同名不同账号「改选」时正文昵称不变，
+      // 只靠文本 diff 判定「新增 @」会漏发（用户实报：编辑里重选「王晔（朋友）」后一条通知都没发）。
+      const pickedInEdit = new Set();
+      const detachAtSuggester = window.AtSuggester.attach(composer, makeAtSuggesterOptions((p) => pickedInEdit.add(p.nickname)));
       function detachSuggesters() {
         detachTagSuggester();
         detachAtSuggester();
@@ -890,8 +893,11 @@
           detachSuggesters();
           state.editingId = null;
           upsertLocal(updated);
-          // @ 提及通知：只在本次编辑新增了 @联系人时发（原稿已有的 @ 不重复打扰）
-          const added = atNamesIn(val).filter((n) => atNamesIn(memo.content).indexOf(n) === -1);
+          // @ 提及通知：正文新增了 @联系人，或本次编辑里重新选定了某人（同名改选）时才发；
+          // 单纯改文字/重复保存不重复打扰。
+          const added = atNamesIn(val).filter((n) =>
+            atNamesIn(memo.content).indexOf(n) === -1 || pickedInEdit.has(n)
+          );
           if (added.length) await notifyMentions(val, memo.id);
         } catch (err) {
           handleSyncError(err, '保存失败');
@@ -2035,7 +2041,7 @@
    * mentionPicks：昵称小写 → uid。正文只保存昵称文本，同名不同 Q助理账号时，
    * 只有记住「用户在下拉里点了哪一个」才能把通知发给对的人（用户实报 @王晔 发给了陌生人）。
    */
-  function makeAtSuggesterOptions() {
+  function makeAtSuggesterOptions(onPicked) {
     let lastError = '';
     return {
       loadContacts: () => window.ideaNote.mentions.contacts().then((r) => {
@@ -2052,10 +2058,14 @@
         }
         return [];
       }),
-      // 用户在下拉里确认了某个账号：记下 uid，通知时按它精确定位（不受同名影响）
+      // 用户在下拉里确认了某个账号：记下 uid，通知时按它精确定位（不受同名影响）；
+      // onPicked 让调用方（编辑卡片）知道「本次编辑里重选过谁」，同名改选时才不会漏发通知
       onPick: (p) => {
         if (!p || !p.nickname || !p.uid) return;
         mentionPicks[String(p.nickname).toLowerCase()] = String(p.uid);
+        if (typeof onPicked === 'function') {
+          try { onPicked(p); } catch (e) { /* 回调异常不影响插入 */ }
+        }
       },
       emptyText: () => (lastError ? '暂无联系人（' + lastError + '）' : '暂无联系人')
     };

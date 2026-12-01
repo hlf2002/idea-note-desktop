@@ -16,6 +16,9 @@ const fs = require('fs');
 const http = require('http');
 const { initApp } = require('./app-core');
 const { registerWindowControls } = require('./window-controls');
+// mock API 要把 content_json 还原成 plain_text：不还原的话所有 mock 笔记内容都是固定兜底文案，
+// 编辑类场景（如「正文已有 @某人 再重选」）根本构造不出来
+const { contentJsonToText } = require('./qz/content');
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'idea-note-smoke-'));
 app.setPath('userData', tmpDir); // 独立数据目录，不污染真实数据
@@ -92,7 +95,7 @@ function makeMockApi() {
     async createNote({ content_json, images }) {
       const item = {
         id: nextId++,
-        plain_text: (content_json && content_json.__plain) || '新增 #测试',
+        plain_text: (content_json && (content_json.__plain || contentJsonToText(content_json))) || '新增 #测试',
         tags: ['测试'],
         create_time: now,
         update_time: now,
@@ -106,7 +109,7 @@ function makeMockApi() {
       const idx = store.findIndex((s) => String(s.id) === String(id));
       const item = {
         id: Number(id),
-        plain_text: (content_json && content_json.__plain) || '已改 #改过',
+        plain_text: (content_json && (content_json.__plain || contentJsonToText(content_json))) || '已改 #改过',
         tags: ['改过'],
         create_time: idx >= 0 ? store[idx].create_time : now,
         update_time: now,
@@ -941,7 +944,93 @@ const QR_SAMPLE = [
       pickedUidPassed
     }));
 
-    // @ 分享页删除联动：删除含 @ 的笔记后，unpublish 必须收到该笔记 id
+    // ---- 场景：编辑一条正文已有 @测试联系人 的笔记，在下拉里重选同一昵称（同名改选）→ 必须再次通知 ----
+    // 只按文本 diff 判定「新增 @」时，昵称没变会漏发（用户实报：重选「王晔（朋友）」后一条通知都没发）
+    const editReAt = await win.webContents.executeJavaScript(`(async () => {
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const out = {};
+      try {
+        const ce = document.getElementById('composer');
+        ce.innerHTML = '';
+        ce.focus();
+        const s0 = window.getSelection();
+        const r0 = document.createRange();
+        r0.selectNodeContents(ce); r0.collapse(false);
+        s0.removeAllRanges(); s0.addRange(r0);
+        // 发布前记 id 基线：之后按差集定位这条新笔记（内容里的词可能被排版拆开，不能靠文本匹配）
+        const readMemos = (c) => (Array.isArray(c) ? c : ((c && c.memos) || []));
+        const beforeIds = new Set(readMemos(await window.ideaNote.sync.cache()).map((m) => String(m && m.id)));
+        document.execCommand('insertText', false, '@测试联系人 编辑重选检查');
+        await wait(150);
+        out.composerText = (ce.textContent || '').slice(0, 60);
+        const sendBtn0 = document.getElementById('composer-send');
+        if (sendBtn0) sendBtn0.click();
+        await wait(1100);
+        out.toastAfterPublish = (document.getElementById('toast') || {}).textContent || '';
+        const afterMemos = readMemos(await window.ideaNote.sync.cache());
+        const added = afterMemos.find((m) => m && !beforeIds.has(String(m.id)));
+        out.newId = added ? String(added.id) : null;
+        // 切到「全部笔记」保证新卡片在 DOM 里
+        const navAll = document.getElementById('nav-all');
+        if (navAll) { navAll.click(); await wait(400); }
+        const target = out.newId ? document.querySelector('.memo-card[data-id="' + out.newId + '"]') : null;
+        out.targetId = target ? target.dataset.id : null;
+        const editBtn = target ? target.querySelector('[data-action="edit"]') : null;
+        out.editBtnFound = !!editBtn;
+        if (!editBtn) return out;
+        editBtn.click();
+        await wait(300);
+        const editEl = document.querySelector('.memo-edit-card .composer');
+        const editCard = editEl ? editEl.closest('.memo-edit-card') : null;
+        out.editOpen = !!editEl;
+        if (!editEl) return out;
+        // 场景前提：编辑器里已经有 @测试联系人（同名改选时正文昵称不变，文本 diff 判不出新增）
+        out.beforeText = (editEl.textContent || '').slice(0, 60);
+        out.beforeHasAt = /@测试联系人/.test(out.beforeText);
+        editEl.focus();
+        const s1 = window.getSelection();
+        const r1 = document.createRange();
+        r1.selectNodeContents(editEl); r1.collapse(false);
+        s1.removeAllRanges(); s1.addRange(r1);
+        document.execCommand('insertText', false, ' 二次确认');
+        await wait(150);
+        const atBtn = editCard ? editCard.querySelector('[data-edit-tool="at"]') : null;
+        out.atBtnFound = !!atBtn;
+        if (atBtn) { atBtn.click(); await wait(500); }
+        const boxes = document.querySelectorAll('.tag-suggest.at-suggest');
+        const box = boxes.length ? boxes[boxes.length - 1] : null;
+        const item = box ? box.querySelector('.tag-suggest-item') : null;
+        out.itemName = item ? item.dataset.name : null;
+        out.itemUid = item ? item.dataset.uid : null;
+        if (item) {
+          editEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          await wait(300);
+        }
+        out.afterText = (editEl.textContent || '').slice(-40);
+        const saveBtn = editCard ? editCard.querySelector('[data-edit-tool="save"]') : null;
+        out.saveFound = !!saveBtn;
+        if (saveBtn) { saveBtn.click(); await wait(1200); }
+        out.editClosed = !document.querySelector('.memo-edit-card');
+        out.toastAfterSave = (document.getElementById('toast') || {}).textContent || '';
+        // 清场：删掉这条临时笔记（否则 cacheOnDisk.memos 条数断言假失败）
+        const c = await window.ideaNote.sync.cache();
+        const memos = Array.isArray(c) ? c : ((c && c.memos) || []);
+        out.cacheCount = memos.length;
+        out.cacheRecent = memos.slice(0, 3).map((m) => ((m && m.content) || '').slice(0, 40));
+        const mine = memos.find((m) => m && String(m.id) === out.newId);
+        if (mine) await window.ideaNote.sync.remove(mine.id);
+        out.cleaned = !!mine;
+      } catch (e) { out.err = String((e && e.message) || e); }
+      return out;
+    })()`);
+    const reEditMsg = (mockCli.sentMessages || []).slice().reverse().find((m) => /二次确认/.test(m.text || ''));
+    const editReAtNotifyOk = !!(reEditMsg && reEditMsg.picks && reEditMsg.picks['测试联系人'] === 'u_smoke_1');
+    console.log('SMOKE_EDIT_REAT=' + JSON.stringify({
+      ...editReAt,
+      notifyText: reEditMsg ? reEditMsg.text : null,
+      picks: reEditMsg ? reEditMsg.picks : null,
+      editReAtNotifyOk
+    }));
     console.log('SMOKE_UNPUBLISH=' + JSON.stringify({ calls: unpublishCalls, deletedId: atResult.mentionsCreatedId || '' }));
 
     // @ 分享页链路：mock 生成的 URL 必须传入 cli.notifyMentions 的第三参
@@ -1225,6 +1314,12 @@ const QR_SAMPLE = [
       c118: atResult.pickName === '测试联系人' && atResult.pickUid === 'u_smoke_1',
       c119: pickedUidPassed === true,
       c120: /@测试联系人/.test(atResult.afterPickText || ''),
+      // 编辑里重选同名账号（正文昵称不变）也必须发通知：文本 diff 判不出，靠 pickedInEdit
+      c121: editReAt.editOpen === true && editReAt.itemUid === 'u_smoke_1',
+      c122: editReAtNotifyOk === true,
+      c123: !editReAt.err && editReAt.cleaned === true,
+      // 场景有效性：编辑前正文就已含 @测试联系人（纯文本 diff 会判成「没新增」→ 旧逻辑漏发）
+      c124: editReAt.beforeHasAt === true && editReAt.itemName === '测试联系人',
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
     if (failed.length) console.log('SMOKE_FAILED=' + JSON.stringify(failed));
