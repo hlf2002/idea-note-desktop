@@ -184,7 +184,9 @@
         var item = document.createElement('div');
         item.className = 'tag-suggest-item' + (idx === activeIndex ? ' active' : '');
         item.setAttribute('role', 'option');
-        item.dataset.name = c.nickname || '';
+        // name 用于插入正文（无昵称时退化为备注）；uid 只在内存里区分同名账号，绝不插入正文
+        item.dataset.name = c.nickname || c.remark || '';
+        item.dataset.uid = c.uid == null ? '' : String(c.uid);
         var at = document.createElement('span');
         at.className = 'at-sign';
         at.textContent = '@';
@@ -235,8 +237,15 @@
       var items = box.querySelectorAll('.tag-suggest-item');
       var item = items[activeIndex];
       if (!item) { close(); return; }
+      var name = item.dataset.name || '';
+      if (!name) { close(); return; } // 无昵称也无备注：插入空 @ 没有意义
       var end = composer.caretOffset();
-      composer.replaceText(queryState.start, end, '@' + item.dataset.name + ' ');
+      composer.replaceText(queryState.start, end, '@' + name + ' ');
+      // 记住「用户到底选了哪个账号」：正文里只有昵称文本，同名不同 Q助理账号时
+      // 通知环节只能靠这份映射判定，否则会按 friend list 顺序随机发给另一个人。
+      if (typeof opts.onPick === 'function' && item.dataset.uid) {
+        try { opts.onPick({ nickname: name, uid: item.dataset.uid }); } catch (e) { /* 回调异常不影响插入 */ }
+      }
       close();
       composer.focus();
     }

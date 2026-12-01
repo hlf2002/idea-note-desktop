@@ -109,6 +109,100 @@ test('resolveMentions: 昵称与备注指向同一人时按昵称命中', () => 
   assert.strictEqual(r[0].uid, 'u3');
 });
 
+// ============ resolveMentions：同名不同账号（用户实报 @王晔 发给了陌生人） ============
+const DUPE_CONTACTS = [
+  { uid: 'u_stranger', nickname: '王晔', remark: '', linkType: 0 },
+  { uid: 'u_friend', nickname: '王晔', remark: '老王', linkType: 2 }
+];
+
+test('resolveMentions: 同名多账号时按用户在 @ 下拉里选中的 uid 定位', () => {
+  const r = resolveMentions([{ name: '王晔' }], DUPE_CONTACTS, { '王晔': 'u_friend' });
+  assert.strictEqual(r.length, 1);
+  assert.strictEqual(r[0].uid, 'u_friend', '选中的是朋友，就必须发给朋友那条');
+  assert.strictEqual(r[0].ambiguous, undefined);
+});
+
+test('resolveMentions: picks 键忽略大小写', () => {
+  const contacts = [
+    { uid: 'a', nickname: 'Pitt', remark: '', linkType: 0 },
+    { uid: 'b', nickname: 'pitt', remark: '', linkType: 2 }
+  ];
+  const r = resolveMentions([{ name: 'PITT' }], contacts, { 'pitt': 'a' });
+  assert.strictEqual(r[0].uid, 'a');
+});
+
+test('resolveMentions: picks 过期（uid 已不在联系人里）时退回昵称匹配，不抛错', () => {
+  const r = resolveMentions([{ name: '王晔' }], DUPE_CONTACTS, { '王晔': 'u_gone' });
+  assert.strictEqual(r.length, 1);
+  assert.strictEqual(r[0].uid, 'u_friend', '有一条非陌生人关系时按关系匹配');
+});
+
+test('resolveMentions: 无 picks 但同名里只有一条有真实关系时选它', () => {
+  const r = resolveMentions([{ name: '王晔' }], DUPE_CONTACTS);
+  assert.strictEqual(r.length, 1);
+  assert.strictEqual(r[0].uid, 'u_friend');
+});
+
+test('resolveMentions: 同名多条且无法判定时标歧义（调用方不得发送）', () => {
+  const contacts = [
+    { uid: 'x1', nickname: '王晔', remark: '', linkType: 0 },
+    { uid: 'x2', nickname: '王晔', remark: '', linkType: 0 }
+  ];
+  const r = resolveMentions([{ name: '王晔' }], contacts);
+  assert.strictEqual(r.length, 1);
+  assert.strictEqual(r[0].ambiguous, true);
+  assert.strictEqual(r[0].candidateCount, 2);
+  assert.strictEqual(r[0].uid, '');
+});
+
+test('resolveMentions: 同名多条且都有关系（都非陌生人）时报歧义，不猜', () => {
+  const contacts = [
+    { uid: 'y1', nickname: '王晔', remark: '', linkType: 2 },
+    { uid: 'y2', nickname: '王晔', remark: '', linkType: 5 }
+  ];
+  const r = resolveMentions([{ name: '王晔' }], contacts);
+  assert.strictEqual(r[0].ambiguous, true);
+  assert.strictEqual(r[0].candidateCount, 2);
+});
+
+// ============ notifyMentions：按 picks 发给选定账号 / 歧义一律不发 ============
+function makeNotifyCli(contacts) {
+  const cli = new QzCli({});
+  const sentTo = [];
+  cli.isAvailable = async () => ({ ok: true });
+  cli.listContacts = async () => contacts;
+  cli.myDefaultAgentId = async () => 'agent-me';
+  cli.friendAgentId = async (uid) => (uid ? 'agent-' + uid : '');
+  cli.findConversation = async (uid) => ([
+    { conversationId: 'c-' + uid, isGroup: 0, ownerAgentId: 'agent-me', friendAgentId: 'agent-' + uid }
+  ]);
+  cli.sendMessage = async (cid) => { sentTo.push(cid); return { ok: true, error: null }; };
+  return { cli, sentTo };
+}
+
+test('notifyMentions: 同名时按 picks 发给用户选中的账号', async () => {
+  const { cli, sentTo } = makeNotifyCli(DUPE_CONTACTS);
+  const r = await cli.notifyMentions('@王晔 一起吃饭', '我', '', { '王晔': 'u_friend' });
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(r.sent.length, 1);
+  assert.strictEqual(r.sent[0].uid, 'u_friend');
+  assert.deepStrictEqual(sentTo, ['c-u_friend'], '私信必须发到选中账号的会话');
+  assert.deepStrictEqual(r.ambiguous || [], []);
+});
+
+test('notifyMentions: 同名无法判定时一条都不发，并把歧义回给渲染层', async () => {
+  const { cli, sentTo } = makeNotifyCli([
+    { uid: 'x1', nickname: '王晔', remark: '', linkType: 0 },
+    { uid: 'x2', nickname: '王晔', remark: '', linkType: 0 }
+  ]);
+  const r = await cli.notifyMentions('@王晔 一起吃饭', '我', '');
+  assert.deepStrictEqual(sentTo, [], '歧义时绝不能猜一个发出去');
+  assert.strictEqual(r.sent.length, 0);
+  assert.strictEqual(r.ambiguous.length, 1);
+  assert.strictEqual(r.ambiguous[0].name, '王晔');
+  assert.strictEqual(r.ambiguous[0].count, 2);
+});
+
 // ============ pickConversation（@ 通知：必须是「我+我的默认助理+对方+对方的默认助理」双人会话） ============
 test('pickConversation: 双方默认助理都在的双人会话命中', () => {
   const convs = [

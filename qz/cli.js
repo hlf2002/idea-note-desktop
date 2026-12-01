@@ -630,10 +630,11 @@ class QzCli {
    * @param {string} text 想法全文（含 @昵称）
    * @param {string} senderName 发送者昵称
    * @param {string} [pageUrl] 该想法对应的网站分享页 URL（有则附在私信末尾）
-   * @returns {Promise<{ok:boolean, sent:Array, skipped?:string, error?:string}>}
+   * @param {object} [picks] 用户在 @ 下拉里选中的「昵称小写 → uid」映射（同名不同账号时唯一可靠的判据）
+   * @returns {Promise<{ok:boolean, sent:Array, skipped?:string, error?:string, ambiguous?:Array<{name:string,count:number}>}>}
    *   sent 每项 { name, nickname, uid, ok, error, conversationId }
    */
-  async notifyMentions(text, senderName, pageUrl) {
+  async notifyMentions(text, senderName, pageUrl, picks) {
     const mentions = extractMentions(String(text == null ? '' : text));
     if (!mentions.length) return { ok: true, sent: [], skipped: 'no_mentions' };
 
@@ -647,8 +648,13 @@ class QzCli {
     }
 
     const contacts = await this.listContacts();
-    const targets = resolveMentions(mentions, contacts);
-    if (!targets.length) return { ok: true, sent: [], skipped: 'no_matched_contact' };
+    const resolved = resolveMentions(mentions, contacts, picks);
+    // 同名多个 Q助理账号且无法判定是谁：宁可不发，也不能发给错的人（用户报过 @王晔 打成陌生人）
+    const ambiguous = resolved
+      .filter((t) => t && t.ambiguous)
+      .map((t) => ({ name: t.name, count: t.candidateCount || 0 }));
+    const targets = resolved.filter((t) => t && !t.ambiguous);
+    if (!targets.length) return { ok: true, sent: [], skipped: 'no_matched_contact', ambiguous };
 
     // 我的默认助理（私人助理）：所有目标都发在「owner 侧 = 我的默认助理」的会话里
     const myAgentId = await this.myDefaultAgentId();
@@ -698,7 +704,7 @@ class QzCli {
         created: false
       });
     }
-    return { ok: sent.some((s) => s.ok), sent };
+    return { ok: sent.some((s) => s.ok), sent, ambiguous };
   }
 }
 
@@ -794,23 +800,71 @@ function extractMentions(text) {
   return out;
 }
 
-/** @提及名 匹配联系人（昵称或备注，忽略大小写）；去重保序 */
-function resolveMentions(mentions, contacts) {
+/**
+ * @提及名 匹配联系人（昵称或备注，忽略大小写）；去重保序。
+ *
+ * 同名不同账号（用户实报：下拉里选的是「王晔（朋友）」，通知却发给了「王晔（陌生人）」）：
+ * 正文里只有昵称文本、不带 uid，所以必须靠 picks 记忆用户在下拉里到底选了谁。
+ *   1. picks[key]（昵称小写 → uid）命中且该 uid 确实对应该昵称/备注 → 用它（唯一可靠依据）；
+ *   2. 昵称/备注只命中一个联系人 → 用它；
+ *   3. 命中多条 → 「有真实关系」（link_type 非 0）且唯一时用它，否则判歧义：
+ *      返回项标记 ambiguous，调用方必须跳过（宁可不发，也不发给错的人）。
+ * @param {object[]} mentions [{name}]
+ * @param {object[]} contacts [{uid, nickname, remark, linkType}]
+ * @param {object} [picks] 昵称小写 → uid
+ * @returns {object[]} [{name, uid, contact}] 或 [{name, uid:'', contact:null, ambiguous:true, candidateCount}]
+ */
+function resolveMentions(mentions, contacts, picks) {
+  const list = Array.isArray(contacts) ? contacts : [];
+  const lower = (v) => String(v == null ? '' : v).toLowerCase();
+  const byUid = new Map();
   const byName = new Map();
-  for (const c of contacts || []) {
-    const nick = String(c.nickname || '').toLowerCase();
-    const remark = String(c.remark || '').toLowerCase();
-    if (nick) byName.set(nick, c);
-    if (remark && !byName.has(remark)) byName.set(remark, c);
+  const addName = (key, c) => {
+    if (!key) return;
+    const arr = byName.get(key) || [];
+    if (!arr.some((x) => String(x.uid) === String(c.uid))) arr.push(c);
+    byName.set(key, arr);
+  };
+  for (const c of list) {
+    if (!c || c.uid == null || c.uid === '') continue;
+    byUid.set(String(c.uid), c);
+    addName(lower(c.nickname), c);
+    addName(lower(c.remark), c);
   }
+  const pickMap = picks && typeof picks === 'object' ? picks : {};
   const seen = new Set();
   const out = [];
   for (const m of mentions || []) {
-    const key = String(m.name || '').toLowerCase();
+    const key = lower(m && m.name);
     if (!key || seen.has(key)) continue;
-    const c = byName.get(key);
-    if (!c) continue;
     seen.add(key);
+
+    // 1. 用户在下拉里明确选中的账号
+    let c = null;
+    const pickedUid = pickMap[key];
+    if (pickedUid != null && pickedUid !== '') {
+      const cand = byUid.get(String(pickedUid));
+      // 联系人在选择之后改名/解绑时，映射视为过期，走下面的昵称匹配
+      if (cand && (lower(cand.nickname) === key || lower(cand.remark) === key)) c = cand;
+    }
+
+    // 2/3. 按昵称/备注匹配
+    let ambiguousCount = 0;
+    if (!c) {
+      const cands = byName.get(key) || [];
+      if (cands.length === 1) {
+        c = cands[0];
+      } else if (cands.length > 1) {
+        const related = cands.filter((x) => Number(x.linkType) > 0);
+        if (related.length === 1) c = related[0];
+        else ambiguousCount = cands.length;
+      }
+    }
+
+    if (!c) {
+      if (ambiguousCount) out.push({ name: m.name, uid: '', contact: null, ambiguous: true, candidateCount: ambiguousCount });
+      continue;
+    }
     out.push({ name: m.name, uid: c.uid, contact: c });
   }
   return out;

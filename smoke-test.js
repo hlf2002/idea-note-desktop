@@ -192,13 +192,14 @@ function makeMockCli() {
       cliState.qrLoginHandlers = onEvent;
       return { cancel() { cliState.qrLoginCancels += 1; } };
     },
-    async notifyMentions(text, senderName, pageUrl) {
-      sentMessages.push({ text, senderName, pageUrl });
+    async notifyMentions(text, senderName, pageUrl, picks) {
+      sentMessages.push({ text, senderName, pageUrl, picks: picks || {} });
       return {
         ok: true,
         sent: [
           { name: '测试联系人', nickname: '测试联系人', uid: 'u_smoke_1', ok: true, error: null, conversationId: 'c_smoke_1' }
-        ]
+        ],
+        ambiguous: []
       };
     },
     sentMessages
@@ -884,10 +885,61 @@ const QR_SAMPLE = [
         out.notifySentCount = notify && Array.isArray(notify.sent) ? notify.sent.length : 0;
         out.notifySentName = notify && notify.sent[0] ? notify.sent[0].name : null;
         await window.ideaNote.sync.remove(created2.id);
+
+        // @ 下拉选中必须把「选的是哪个账号」带到通知链路（同名不同 Q助理账号时唯一判据）：
+        // 真实 UI 走一遍「输入 @ → Enter 选中 → 点发送」，主进程侧断言 picks 里的 uid。
+        composerEl.innerHTML = '';
+        composerEl.focus();
+        const sel3 = window.getSelection();
+        const range3 = document.createRange();
+        range3.selectNodeContents(composerEl);
+        range3.collapse(false);
+        sel3.removeAllRanges();
+        sel3.addRange(range3);
+        document.execCommand('insertText', false, '@');
+        await wait(500);
+        const box3 = document.querySelector('.tag-suggest.at-suggest');
+        const first3 = box3 ? box3.querySelector('.tag-suggest-item') : null;
+        out.pickName = first3 ? first3.dataset.name : null;
+        out.pickUid = first3 ? first3.dataset.uid : null;
+        if (first3) {
+          composerEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+          await wait(300);
+        }
+        out.afterPickText = composerEl.textContent;
+        document.execCommand('insertText', false, ' 选择账号检查');
+        await wait(150);
+        const sendBtn = document.getElementById('composer-send');
+        // 记录发布前已有的笔记 id：发布后按差集删掉这条（不能留在缓存里影响 cacheOnDisk.memos 条数断言）
+        const readMemos = (c) => (Array.isArray(c) ? c : ((c && c.memos) || []));
+        let beforeIds = new Set();
+        try { beforeIds = new Set(readMemos(await window.ideaNote.sync.cache()).map((m) => String(m && m.id))); } catch (e) { /* ignore */ }
+        if (sendBtn) sendBtn.click();
+        await wait(900);
+        out.publishClicked = !!sendBtn;
+        try {
+          const afterMemos = readMemos(await window.ideaNote.sync.cache());
+          const added = afterMemos.filter((m) => m && !beforeIds.has(String(m.id)));
+          for (const m of added) await window.ideaNote.sync.remove(m.id);
+          out.removedAdded = added.length;
+        } catch (e) { out.cleanupErr = String((e && e.message) || e); }
       } catch (e) { out.atErr = String((e && e.message) || e); }
       return out;
     })()`);
     console.log('SMOKE_AT_RESULT=' + JSON.stringify(atResult));
+
+    // @ 下拉选中的账号 uid 必须经 mentionPicks 传到 cli.notifyMentions 的 picks
+    // （同名不同 Q助理账号时，这是唯一能判定「发给谁」的依据）
+    const publishMsg = (mockCli.sentMessages || []).slice().reverse()
+      .find((m) => /选择账号检查/.test(m.text || ''));
+    const pickedUidPassed = !!(publishMsg && publishMsg.picks && atResult.pickName
+      && publishMsg.picks[String(atResult.pickName).toLowerCase()] === atResult.pickUid);
+    console.log('SMOKE_PICKS=' + JSON.stringify({
+      pickName: atResult.pickName,
+      pickUid: atResult.pickUid,
+      picks: publishMsg ? publishMsg.picks : null,
+      pickedUidPassed
+    }));
 
     // @ 分享页删除联动：删除含 @ 的笔记后，unpublish 必须收到该笔记 id
     console.log('SMOKE_UNPUBLISH=' + JSON.stringify({ calls: unpublishCalls, deletedId: atResult.mentionsCreatedId || '' }));
@@ -1169,6 +1221,10 @@ const QR_SAMPLE = [
         : (result.lbCoversWinControls === true && result.lbHitIsWinCtl === false),
       // mac 原生交通灯在 DOM 之上，必须经 IPC 隐藏：打开时 false、关闭时 true
       c117: buttonsVisibleCalls.indexOf(false) !== -1 && buttonsVisibleCalls.indexOf(true) !== -1,
+      // @ 下拉选中 → 通知按选中账号的 uid 定位（用户报「@了王晔，通知发给同名陌生账号」的回归闸门）
+      c118: atResult.pickName === '测试联系人' && atResult.pickUid === 'u_smoke_1',
+      c119: pickedUidPassed === true,
+      c120: /@测试联系人/.test(atResult.afterPickText || ''),
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
     if (failed.length) console.log('SMOKE_FAILED=' + JSON.stringify(failed));

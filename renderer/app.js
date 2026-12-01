@@ -32,6 +32,11 @@
     composerImages: []   // 顶部输入框待发送图片：[{ key, imageId, fileName, status, error }]
   };
 
+  // @ 下拉里用户实际选中的账号：昵称小写 → uid。
+  // 正文只保存「@昵称」文本，同名不同 Q助理账号时（用户实报：选的是「王晔（朋友）」，
+  // 通知却发给了「王晔（陌生人）」），只有这份选择映射能判定该发给谁。
+  const mentionPicks = {};
+
   const el = {
     loginView: $('#login-view'),
     appView: $('#app-view'),
@@ -2026,6 +2031,9 @@
    * @ 联系人联想的公共配置（顶部输入框与编辑卡片共用）。
    * 联系人拉取失败时把原因带回浮层（「暂无联系人（qz CLI 未登录）」），
    * 别只显示「暂无联系人」——分不清是没装 qz CLI、没登录，还是打包问题。
+   *
+   * mentionPicks：昵称小写 → uid。正文只保存昵称文本，同名不同 Q助理账号时，
+   * 只有记住「用户在下拉里点了哪一个」才能把通知发给对的人（用户实报 @王晔 发给了陌生人）。
    */
   function makeAtSuggesterOptions() {
     let lastError = '';
@@ -2044,6 +2052,11 @@
         }
         return [];
       }),
+      // 用户在下拉里确认了某个账号：记下 uid，通知时按它精确定位（不受同名影响）
+      onPick: (p) => {
+        if (!p || !p.nickname || !p.uid) return;
+        mentionPicks[String(p.nickname).toLowerCase()] = String(p.uid);
+      },
       emptyText: () => (lastError ? '暂无联系人（' + lastError + '）' : '暂无联系人')
     };
   }
@@ -2177,21 +2190,26 @@
 
   /**
    * @ 提及通知（新建与编辑共用）：想法已落库后调用，通知失败/不可用不阻塞。
+   * 传 mentionPicks：正文只有「@昵称」，同名不同 Q助理账号时按用户在 @ 下拉里选中的 uid 定位。
+   * 返回 ambiguous（同名多条且无法判定）时一律不发，并提示用户重新选择——绝不猜。
    * @param {string} text 想法全文
    * @param {string} ideaId 笔记 id（分享页联动删除用）
    */
   async function notifyMentions(text, ideaId) {
     try {
-      const notify = await window.ideaNote.mentions.notify(text, ideaId);
-      if (notify && notify.ok && Array.isArray(notify.sent) && notify.sent.length) {
-        const sent = notify.sent.filter((s) => s.ok);
-        const failed = notify.sent.filter((s) => !s.ok);
-        if (sent.length && !failed.length) showToast('已通知 ' + sent.length + ' 位联系人');
-        else if (sent.length && failed.length) showToast('已通知 ' + sent.length + ' 位，' + failed.map((f) => f.name + (f.error ? '(' + f.error + ')' : '')).join('、') + ' 未送达', 4000);
-        else showToast('@通知未送达：' + failed.map((f) => f.name + (f.error ? '(' + f.error + ')' : '')).join('、'), 4000);
-      } else if (notify && notify.error) {
-        showToast('已保存，但 @通知不可用：' + notify.error, 4000);
+      const notify = await window.ideaNote.mentions.notify(text, ideaId, Object.assign({}, mentionPicks));
+      const list = (notify && Array.isArray(notify.sent)) ? notify.sent : [];
+      const sent = list.filter((s) => s.ok);
+      const failed = list.filter((s) => !s.ok);
+      const ambiguous = (notify && Array.isArray(notify.ambiguous)) ? notify.ambiguous : [];
+      const parts = [];
+      if (sent.length) parts.push('已通知 ' + sent.length + ' 位联系人');
+      if (failed.length) parts.push(failed.map((f) => f.name + (f.error ? '(' + f.error + ')' : '')).join('、') + ' 未送达');
+      if (ambiguous.length) {
+        parts.push(ambiguous.map((a) => '@' + a.name + (a.count > 1 ? '（' + a.count + ' 个同名账号）' : '') + ' 未通知，请从 @ 列表重新选择').join('；'));
       }
+      if (parts.length) showToast('已保存：' + parts.join('；'), 5000);
+      else if (notify && notify.error) showToast('已保存，但 @通知不可用：' + notify.error, 4000);
     } catch (e) {
       console.warn('[mentions] 通知失败: ' + ((e && e.message) || e));
     }

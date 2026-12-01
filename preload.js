@@ -60,7 +60,7 @@ contextBridge.exposeInMainWorld('ideaNote', {
   // @ 提及通知：本机 qz CLI 联系人 + 发布后通知
   mentions: {
     contacts: () => ipcRenderer.invoke('mentions:contacts'),
-    notify: (text, ideaId) => ipcRenderer.invoke('mentions:notify', text, ideaId)
+    notify: (text, ideaId, picks) => ipcRenderer.invoke('mentions:notify', text, ideaId, picks)
   },
   // 应用
   app: {

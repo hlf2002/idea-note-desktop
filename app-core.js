@@ -506,7 +506,8 @@ function initApp({ authFile, cacheFile, legacyFile, dataDir, apiOverride, qzCliO
   // 发布后通知 @ 的联系人：解析正文 @昵称 → 匹配联系人 → 逐人发私信
   // 通知内容附上网站分享页链接（先生成分享页；失败则降级为不带链接的普通通知）
   // 生成分享页时绑定笔记 id（ideaId）：删除笔记时按 ideaId 联动删除分享页
-  ipcMain.handle('mentions:notify', (_e, text, ideaId) => guard(async () => {
+  // picks：用户在 @ 下拉里选中的「昵称小写 → uid」，同名不同账号时靠它判定发给谁
+  ipcMain.handle('mentions:notify', (_e, text, ideaId, picks) => guard(async () => {
     const sender = (authStore.auth && authStore.auth.nickname) || '';
     const avatar = (authStore.auth && authStore.auth.avatar) || '';
     let pageUrl = '';
@@ -517,7 +518,7 @@ function initApp({ authFile, cacheFile, legacyFile, dataDir, apiOverride, qzCliO
     } catch (err) {
       console.warn('[mentions] 生成分享页失败，本次通知不带链接: ' + ((err && err.message) || err));
     }
-    return cli.notifyMentions(text, sender, pageUrl);
+    return cli.notifyMentions(text, sender, pageUrl, picks);
   }));
 
   // 后台保鲜：每 30 分钟检查，access_token 快过期或 refresh_token 需滚动时自动续期
