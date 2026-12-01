@@ -124,6 +124,33 @@ test('md: 空输入', () => {
   assert.strictEqual(Md.render(null), '<p><br></p>');
 });
 
+// ============ md: @提及 chip（与 #标签 chip 用不同底色，用户 2026-12-01 要求） ============
+test('md: @昵称 渲染为 at-inline chip（紧贴文字也算）', () => {
+  const html = Md.render('找 @施展 确认', { highlightTags: true });
+  assert.ok(html.includes('<span class="at-inline">@施展</span>'), html);
+  const tight = Md.render('这事得问@Pitt 一下', { highlightTags: true });
+  assert.ok(tight.includes('<span class="at-inline">@Pitt</span>'), tight);
+});
+
+test('md: @昵称 chip 与 #标签 chip 互不吞并（紧贴时也分开）', () => {
+  const html = Md.render('#灵感@施展', { highlightTags: true });
+  assert.ok(html.includes('<span class="tag-inline">#灵感</span>'), html);
+  assert.ok(html.includes('<span class="at-inline">@施展</span>'), html);
+});
+
+test('md: 邮箱地址不染成 @提及 chip', () => {
+  const html = Md.render('发到 a@b.com 即可', { highlightTags: true });
+  assert.ok(!html.includes('at-inline'), html);
+  assert.ok(html.includes('a@b.com'), html);
+});
+
+test('md: 编辑态（renderWysiwyg）也给 @昵称 加 chip', () => {
+  const html = Md.renderWysiwyg('找 @施展 确认');
+  assert.ok(html.includes('<span class="at-inline">@施展</span>'), html);
+  const mail = Md.renderWysiwyg('发到 a@b.com 即可');
+  assert.ok(!mail.includes('at-inline'), mail);
+});
+
 // ============ store.js ============
 function tmpStore() {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'idea-note-test-'));

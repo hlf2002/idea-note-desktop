@@ -434,6 +434,19 @@ html, body {
 }
 .tag-inline:hover { opacity: .75; }
 
+/* @提及 chip：与 #标签 的暖棕底刻意区分（用户 2026-12-01 要求），用偏冷的蓝底蓝字 */
+.at-inline {
+  display: inline-block;
+  color: #3c6b8a; cursor: default;
+  background: #dbe8f2;
+  border-radius: 5px;
+  padding: 1px 6px;
+  font-size: 0.85em;
+  line-height: 1.5;
+  white-space: nowrap;
+  vertical-align: baseline;
+}
+
 /* 标签联想下拉（fixed 浮层，独立于编辑器 DOM，reflow 不破坏） */
 .tag-suggest {
   position: fixed;

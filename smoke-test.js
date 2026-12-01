@@ -930,7 +930,7 @@ const QR_SAMPLE = [
           await wait(300);
         }
         out.afterPickText = composerEl.textContent;
-        document.execCommand('insertText', false, ' 选择账号检查');
+        document.execCommand('insertText', false, ' 选择账号检查 #测试');
         await wait(150);
         const sendBtn = document.getElementById('composer-send');
         // 记录发布前已有的笔记 id：发布后按差集删掉这条（不能留在缓存里影响 cacheOnDisk.memos 条数断言）
@@ -940,6 +940,18 @@ const QR_SAMPLE = [
         if (sendBtn) sendBtn.click();
         await wait(900);
         out.publishClicked = !!sendBtn;
+        // @提及 chip 必须与 #标签 chip 不同底色（用户 2026-12-01 要求）
+        out.atChip = (() => {
+          const at = document.querySelector('.memo-content .at-inline');
+          const tag = document.querySelector('.memo-content .tag-inline');
+          return {
+            atFound: !!at,
+            tagFound: !!tag,
+            atText: at ? at.textContent : null,
+            atBg: at ? getComputedStyle(at).backgroundColor : null,
+            tagBg: tag ? getComputedStyle(tag).backgroundColor : null
+          };
+        })();
         try {
           const afterMemos = readMemos(await window.ideaNote.sync.cache());
           const added = afterMemos.filter((m) => m && !beforeIds.has(String(m.id)));
@@ -1342,6 +1354,11 @@ const QR_SAMPLE = [
       c124: editReAt.beforeHasAt === true && editReAt.itemName === '测试联系人',
       // 紧贴前面文字直接输入 @ 也弹下拉（用户 2026-12-01 要求，此前必须先打空格）
       c125: atResult.atAdjacentShown === true && atResult.atAdjacentItems > 0,
+      // @提及 chip（蓝底）必须与 #标签 chip（暖棕底）区分开（用户 2026-12-01 要求）
+      c126: !!(atResult.atChip && atResult.atChip.atFound && atResult.atChip.tagFound
+        && /@测试联系人/.test(atResult.atChip.atText || '')
+        && atResult.atChip.atBg !== atResult.atChip.tagBg
+        && atResult.atChip.atBg !== 'rgba(0, 0, 0, 0)'),
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
     if (failed.length) console.log('SMOKE_FAILED=' + JSON.stringify(failed));

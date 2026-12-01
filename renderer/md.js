@@ -37,6 +37,18 @@
   }
 
   /**
+   * @提及高亮：@昵称 用蓝色 chip，与 #标签 的暖棕 chip 区分（用户 2026-12-01 要求）。
+   * 排除邮箱形态（@ 后紧跟 .tld），避免把 a@b.com 染成提及色。
+   * 必须在「恢复链接/行内代码占位符」之前调用，否则 mailto 地址里的 @ 也会被染色。
+   */
+  var AT_INLINE_RE = /@([\u4e00-\u9fa5A-Za-z0-9_-]+)(?![A-Za-z0-9_-]*\.[A-Za-z]{2,})/g;
+  function highlightMentions(html) {
+    return String(html).replace(AT_INLINE_RE, function (_, name) {
+      return '<span class="at-inline">@' + name + '</span>';
+    });
+  }
+
+  /**
    * 行内渲染：输入已转义的文本，输出带格式标签的 HTML。
    * 先保护 `code`，再处理链接，最后加粗/斜体/删除线；opts.highlightTags 时把 #标签 变绿。
    */
@@ -75,6 +87,9 @@
 
     // 5) ~~删除线~~
     escaped = escaped.replace(/~~([^~\n]+)~~/g, '<del>$1</del>');
+
+    // 5.5) @提及高亮（先于 #标签：否则 #标签 正则会把紧贴其后的 @昵称一起吞进 tag chip）
+    escaped = highlightMentions(escaped);
 
     // 6) 标签高亮：#标签 变绿（宽松识别——# 后跟非空白字符即识别，位置不限；
     //    排除 HTML 特殊字符与常见标点，避免误伤链接/代码/普通文本符号）
@@ -244,6 +259,8 @@
       '<span class="md-marker">~~</span><del>$1</del><span class="md-marker">~~</span>');
     // 恢复行内代码
     escaped = escaped.replace(new RegExp(keyRe, 'g'), function (_, idx) { return placeholders[Number(idx)]; });
+    // @提及高亮（先于 #标签，避免 tag 正则吞掉紧贴的 @昵称）
+    escaped = highlightMentions(escaped);
     // 标签高亮：保留 # 与标签文本
     escaped = escaped.replace(
       /(^|[\s>（(])#([\u4e00-\u9fa5A-Za-z0-9_\-]+)/g,
