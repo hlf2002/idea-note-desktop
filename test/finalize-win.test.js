@@ -2,6 +2,11 @@
 
 const { test } = require('node:test');
 const assert = require('node:assert');
+const crypto = require('node:crypto');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { execFileSync } = require('node:child_process');
 const { signatureVerdict, parsePublisherNames } = require('../scripts/finalize-win');
 
 test('parsePublisherNames: 打包机实际产出（列表形式）', () => {
@@ -40,4 +45,65 @@ test('签名状态：未知值不乐观放行（HashMismatch 等必须走 fail�
   assert.equal(signatureVerdict(3), 'unknown');
   assert.equal(signatureVerdict(null), 'unknown');
   assert.equal(signatureVerdict(''), 'unknown');
+});
+
+test('finalize-win 端到端收尾：自动清理 dist 与 package-win 中超出最近 2 个版本的历史旧包', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'idea-note-finalize-win-'));
+  const distDir = path.join(tmpRoot, 'dist');
+  const outDir = path.join(distDir, 'package-win');
+  fs.mkdirSync(outDir, { recursive: true });
+
+  const pkg = JSON.parse(fs.readFileSync(path.join(__dirname, '..', 'package.json'), 'utf8'));
+  const productName = pkg.build.productName;
+  const ver = '1.3.4';
+  const exeName = `${productName}-Setup-${ver}.exe`;
+  const exePayload = Buffer.from('mock-win-setup-binary-1.3.4');
+  const sha512 = crypto.createHash('sha512').update(exePayload).digest('base64');
+
+  // 写入 3 个版本的 dist/ 产物（1.3.2 应被清理，1.3.3 与 1.3.4 保留）
+  fs.writeFileSync(path.join(distDir, `${productName}-Setup-1.3.2.exe`), 'old-1.3.2');
+  fs.writeFileSync(path.join(distDir, `${productName}-Setup-1.3.2.exe.blockmap`), 'bm-1.3.2');
+  fs.writeFileSync(path.join(distDir, `${productName}-Setup-1.3.3.exe`), 'keep-1.3.3');
+  fs.writeFileSync(path.join(distDir, exeName), exePayload);
+  fs.writeFileSync(path.join(distDir, `${exeName}.blockmap`), 'bm-1.3.4');
+  fs.writeFileSync(
+    path.join(distDir, 'latest.yml'),
+    `version: ${ver}\nfiles:\n  - url: ${exeName}\n    sha512: ${sha512}\n    size: ${exePayload.length}\npath: ${exeName}\nsha512: ${sha512}\n`
+  );
+
+  // 写入 package-win 中已有的 2 个旧版本（加上本次 1.3.4 共 3 个版本，1.3.2 应被清理）
+  fs.writeFileSync(path.join(outDir, 'idea-note-Setup-1.3.2.exe'), 'old-out-1.3.2');
+  fs.writeFileSync(path.join(outDir, 'idea-note-Setup-1.3.2.exe.blockmap'), 'old-out-bm-1.3.2');
+  fs.writeFileSync(path.join(outDir, 'idea-note-Setup-1.3.3.exe'), 'keep-out-1.3.3');
+
+  try {
+    const stdout = execFileSync(
+      process.execPath,
+      [
+        path.join(__dirname, '..', 'scripts', 'finalize-win.js'),
+        '--dist', distDir,
+        '--out', outDir,
+        '--expect-version', ver,
+        '--skip-sign'
+      ],
+      { encoding: 'utf8' }
+    );
+    assert.match(stdout, /\[cleanup\]/);
+
+    // dist/ 只留 1.3.3、1.3.4 与 latest.yml，1.3.2 已删
+    assert.equal(fs.existsSync(path.join(distDir, `${productName}-Setup-1.3.2.exe`)), false);
+    assert.equal(fs.existsSync(path.join(distDir, `${productName}-Setup-1.3.2.exe.blockmap`)), false);
+    assert.equal(fs.existsSync(path.join(distDir, `${productName}-Setup-1.3.3.exe`)), true);
+    assert.equal(fs.existsSync(path.join(distDir, exeName)), true);
+    assert.equal(fs.existsSync(path.join(distDir, 'latest.yml')), true);
+
+    // dist/package-win/ 只留 1.3.3、1.3.4 与 latest.yml，1.3.2 已删
+    assert.equal(fs.existsSync(path.join(outDir, 'idea-note-Setup-1.3.2.exe')), false);
+    assert.equal(fs.existsSync(path.join(outDir, 'idea-note-Setup-1.3.2.exe.blockmap')), false);
+    assert.equal(fs.existsSync(path.join(outDir, 'idea-note-Setup-1.3.3.exe')), true);
+    assert.equal(fs.existsSync(path.join(outDir, `idea-note-Setup-${ver}.exe`)), true);
+    assert.equal(fs.existsSync(path.join(outDir, 'latest.yml')), true);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
 });
