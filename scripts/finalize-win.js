@@ -242,12 +242,24 @@ function main() {
   }
   pass('断言① dist/latest.yml 已生成');
 
+  // 先确认主安装包存在，再清空并重建投放目录（对齐 release.sh 的 stage_assets：
+  // 投放目录只保留本次待发布版本，避免七牛重复扫旧包、IPA 多候选警告与 Jenkins 归档翻倍）
+  const exeExpected = productName + '-Setup-' + expectVersion + '.exe';
+  if (!fs.existsSync(path.join(opts.dist, exeExpected))) {
+    fail('dist/ 里没有 ' + exeExpected + '：产物版本与期望版本不符，或构建未成功');
+    finish(opts, expectVersion);
+    return;
+  }
+
+  if (path.resolve(opts.out) !== path.resolve(opts.dist)) {
+    fs.rmSync(opts.out, { recursive: true, force: true });
+  }
   fs.mkdirSync(opts.out, { recursive: true });
 
   // 收集本版本产物并 ASCII 改名
   const wanted = [
-    productName + '-Setup-' + expectVersion + '.exe',
-    productName + '-Setup-' + expectVersion + '.exe.blockmap'
+    exeExpected,
+    exeExpected + '.blockmap'
   ];
   const zipName = fs.readdirSync(opts.dist)
     .find((f) => f.endsWith('-' + expectVersion + '-win.zip'));
@@ -259,12 +271,6 @@ function main() {
     if (!fs.existsSync(src)) continue;
     fs.copyFileSync(src, path.join(opts.out, asciiName(name)));
     copied++;
-  }
-  const exeExpected = productName + '-Setup-' + expectVersion + '.exe';
-  if (!fs.existsSync(path.join(opts.dist, exeExpected))) {
-    fail('dist/ 里没有 ' + exeExpected + '：产物版本与期望版本不符，或构建未成功');
-    finish(opts);
-    return;
   }
   pass('已收齐 ' + copied + ' 个产物（ASCII 名：' + wanted.map(asciiName).join(', ') + '）');
 
@@ -314,7 +320,8 @@ function finish(opts, expectVersion) {
     process.exit(3);
   }
   try {
-    cleanupOldArtifacts([opts.dist, opts.out], {
+    // 投放目录 opts.out 每次重建只留当前版本；历史版本按最近 2 个保留在 dist/ 根目录
+    cleanupOldArtifacts([opts.dist], {
       keepCount: 2,
       protectVersions: expectVersion ? [expectVersion] : []
     });

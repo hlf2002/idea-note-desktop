@@ -47,7 +47,7 @@ test('签名状态：未知值不乐观放行（HashMismatch 等必须走 fail�
   assert.equal(signatureVerdict(''), 'unknown');
 });
 
-test('finalize-win 端到端收尾：自动清理 dist 与 package-win 中超出最近 2 个版本的历史旧包', () => {
+test('finalize-win 端到端收尾：dist 仅留最近 2 个版本，package-win 投放目录清空重建只留当前版本', () => {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'idea-note-finalize-win-'));
   const distDir = path.join(tmpRoot, 'dist');
   const outDir = path.join(distDir, 'package-win');
@@ -71,10 +71,10 @@ test('finalize-win 端到端收尾：自动清理 dist 与 package-win 中超出
     `version: ${ver}\nfiles:\n  - url: ${exeName}\n    sha512: ${sha512}\n    size: ${exePayload.length}\npath: ${exeName}\nsha512: ${sha512}\n`
   );
 
-  // 写入 package-win 中已有的 2 个旧版本（加上本次 1.3.4 共 3 个版本，1.3.2 应被清理）
+  // 写入 package-win 中遗留的旧版本（重建后应全部清除，只留当前 1.3.4）
   fs.writeFileSync(path.join(outDir, 'idea-note-Setup-1.3.2.exe'), 'old-out-1.3.2');
   fs.writeFileSync(path.join(outDir, 'idea-note-Setup-1.3.2.exe.blockmap'), 'old-out-bm-1.3.2');
-  fs.writeFileSync(path.join(outDir, 'idea-note-Setup-1.3.3.exe'), 'keep-out-1.3.3');
+  fs.writeFileSync(path.join(outDir, 'idea-note-Setup-1.3.3.exe'), 'old-out-1.3.3');
 
   try {
     const stdout = execFileSync(
@@ -97,11 +97,12 @@ test('finalize-win 端到端收尾：自动清理 dist 与 package-win 中超出
     assert.equal(fs.existsSync(path.join(distDir, exeName)), true);
     assert.equal(fs.existsSync(path.join(distDir, 'latest.yml')), true);
 
-    // dist/package-win/ 只留 1.3.3、1.3.4 与 latest.yml，1.3.2 已删
+    // dist/package-win/ 投放目录只留当前版本 1.3.4 与 latest.yml，不残留旧版本
     assert.equal(fs.existsSync(path.join(outDir, 'idea-note-Setup-1.3.2.exe')), false);
     assert.equal(fs.existsSync(path.join(outDir, 'idea-note-Setup-1.3.2.exe.blockmap')), false);
-    assert.equal(fs.existsSync(path.join(outDir, 'idea-note-Setup-1.3.3.exe')), true);
+    assert.equal(fs.existsSync(path.join(outDir, 'idea-note-Setup-1.3.3.exe')), false);
     assert.equal(fs.existsSync(path.join(outDir, `idea-note-Setup-${ver}.exe`)), true);
+    assert.equal(fs.existsSync(path.join(outDir, `idea-note-Setup-${ver}.exe.blockmap`)), true);
     assert.equal(fs.existsSync(path.join(outDir, 'latest.yml')), true);
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });

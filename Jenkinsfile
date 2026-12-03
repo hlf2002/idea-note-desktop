@@ -28,7 +28,8 @@ pipeline {
     options {
         timestamps()
         disableConcurrentBuilds()
-        buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '2'))
+        // 构建日志留 20 次；归档产物留 4 次（覆盖单平台交替构建时 win/mac 各最近 2 个版本）
+        buildDiscarder(logRotator(numToKeepStr: '20', artifactNumToKeepStr: '4'))
     }
 
     parameters {
