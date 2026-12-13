@@ -768,36 +768,51 @@ const QR_SAMPLE = [
     cliState.contactsAuthFailed = false; // 恢复，后续步骤按已登录预期
 
     // 标签联想（窗口显示后 selection/focus 才正常，隐藏窗口 addRange 不生效）：
-    // 编辑卡片时内容末尾带标签 → 光标进入后下拉弹出；
-    // 光标移到普通文字（非标签输入态）→ 下拉应自动关闭，不再“跟着光标永不消失”
+    // 进入编辑时光标回填到内容末尾，若末尾恰好是 #标签 **不应**自动弹下拉
+    //（用户 2026-12-13 报「点编辑标签下拉就自己出来了」）；
+    // 只有用户主动点工具栏 # 或打字时才弹。弹出后光标移到普通文字 → 下拉应自动关闭。
     const editResult = await win.webContents.executeJavaScript(`(async () => {
       const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const lastOf = (sel) => { const list = document.querySelectorAll(sel); return list.length ? list[list.length - 1] : null; };
       const out = {};
       try {
         const editBtn = document.querySelector('.memo-card [data-action="edit"]');
         if (editBtn) {
           editBtn.click();
-          await wait(200);
+          await wait(300);
           const editEl = document.querySelector('.memo-edit-card .composer');
-          const boxes = document.querySelectorAll('.tag-suggest');
-          const box = boxes.length ? boxes[boxes.length - 1] : null;
           out.editOpen = !!editEl;
-          out.suggestShownOnEnter = !!(box && !box.classList.contains('hidden'));
+          // 进入编辑：标签浮层与 @ 浮层都不应自动弹出（挂载不算用户意图）
+          const tagBox0 = lastOf('.tag-suggest:not(.at-suggest)');
+          out.suggestShownOnEnter = !!(tagBox0 && !tagBox0.classList.contains('hidden'));
+          const atBox0 = lastOf('.tag-suggest.at-suggest');
+          out.atShownOnEnter = !!(atBox0 && !atBox0.classList.contains('hidden'));
           if (editEl) {
-            // 用 Range 把光标移到第一个文本节点第 1 个字符后（普通文字，非标签输入态）
-            const walker = document.createTreeWalker(editEl, NodeFilter.SHOW_TEXT);
-            const firstText = walker.nextNode();
-            if (firstText) {
-              const sel = window.getSelection();
-              const range = document.createRange();
-              range.setStart(firstText, Math.min(1, firstText.nodeValue.length));
-              range.collapse(true);
-              sel.removeAllRanges();
-              sel.addRange(range);
-              await wait(100); // rAF 一帧 + selectionchange 派发
-              out.suggestClosedAfterMove = !!(box && box.classList.contains('hidden'));
-            }
             const card = editEl.closest('.memo-edit-card');
+            // 用户主动点工具栏 # → 才弹标签下拉（修复不能把按钮功能弄坏）
+            const tagBtn = card ? card.querySelector('[data-edit-tool="tag"]') : null;
+            out.tagBtnFound = !!tagBtn;
+            if (tagBtn) {
+              editEl.focus();
+              tagBtn.click();
+              await wait(300);
+              const box = lastOf('.tag-suggest:not(.at-suggest)');
+              out.tagShownAfterBtn = !!(box && !box.classList.contains('hidden'));
+              out.tagItemsAfterBtn = box ? box.querySelectorAll('.tag-suggest-item').length : 0;
+              // 用 Range 把光标移到第一个文本节点第 1 个字符后（普通文字，非标签输入态）
+              const walker = document.createTreeWalker(editEl, NodeFilter.SHOW_TEXT);
+              const firstText = walker.nextNode();
+              if (firstText) {
+                const sel = window.getSelection();
+                const range = document.createRange();
+                range.setStart(firstText, Math.min(1, firstText.nodeValue.length));
+                range.collapse(true);
+                sel.removeAllRanges();
+                sel.addRange(range);
+                await wait(150); // rAF 一帧 + selectionchange 派发
+                out.suggestClosedAfterMove = !!(box && box.classList.contains('hidden'));
+              }
+            }
             // 编辑卡片工具栏 @ 按钮：与顶部输入框一致——插入 ' @' 并弹出联系人联想
             // （旧版是占位 toast「提及 · 敬请期待」，编辑态根本没法 @ 人）
             const atBtn = card ? card.querySelector('[data-edit-tool="at"]') : null;
@@ -807,8 +822,7 @@ const QR_SAMPLE = [
               atBtn.click();
               await wait(400); // 插入后 input 事件 → loadContacts IPC → 浮层渲染
               out.editAtInserted = (editEl.textContent || '').indexOf('@') !== -1;
-              const atBoxes = document.querySelectorAll('.tag-suggest.at-suggest');
-              const atBox = atBoxes.length ? atBoxes[atBoxes.length - 1] : null;
+              const atBox = lastOf('.tag-suggest.at-suggest');
               out.editAtShown = !!(atBox && !atBox.classList.contains('hidden'));
               out.editAtItems = atBox ? atBox.querySelectorAll('.tag-suggest-item').length : 0;
             }
@@ -1098,7 +1112,13 @@ const QR_SAMPLE = [
           },
           emptyText: () => '暂无联系人（qz CLI 未登录）'
         });
-        await wait(200);
+        // 挂载本身不弹下拉（2026-12-13 起：联想只由用户输入触发），要先派发 input 才开始拉取
+        await wait(120);
+        const boxesOnAttach = document.querySelectorAll('.tag-suggest.at-suggest');
+        const attachBox = boxesOnAttach.length ? boxesOnAttach[boxesOnAttach.length - 1] : null;
+        out.shownOnAttach = !!(attachBox && !attachBox.classList.contains('hidden'));
+        fake.dispatchEvent(new Event('input', { bubbles: true }));
+        await wait(300);
         const boxes = document.querySelectorAll('.tag-suggest.at-suggest');
         const box = boxes.length ? boxes[boxes.length - 1] : null;
         out.shown = !!(box && !box.classList.contains('hidden'));
@@ -1285,8 +1305,8 @@ const QR_SAMPLE = [
       c71: cacheOnDisk.memos.length === 2,
       c72: // 标签联想交互（窗口显示后跑）
       editResult.editOpen === true,
-      c73: editResult.suggestShownOnEnter === true,
-      c74: editResult.suggestClosedAfterMove === true,
+      c73: editResult.suggestShownOnEnter === false,   // 进入编辑不自动弹下拉（2026-12-13 用户报）
+      c74: editResult.suggestClosedAfterMove === true, // 主动点 # 弹出后，光标移到普通文字即关闭
       c75: editResult.editCanceled === true,
       c76: // 编辑卡片工具栏 @：插入 ' @' 且弹出联系人联想（此前是占位 toast）
       editResult.editAtBtnFound === true,
@@ -1359,6 +1379,9 @@ const QR_SAMPLE = [
         && /@测试联系人/.test(atResult.atChip.atText || '')
         && atResult.atChip.atBg !== atResult.atChip.tagBg
         && atResult.atChip.atBg !== 'rgba(0, 0, 0, 0)'),
+      // 进入编辑自动弹联想下拉的回归闸门（用户 2026-12-13 报：点编辑标签下拉就出来）
+      c127: editResult.atShownOnEnter === false,
+      c128: editResult.tagBtnFound === true && editResult.tagShownAfterBtn === true && editResult.tagItemsAfterBtn > 0,
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
     if (failed.length) console.log('SMOKE_FAILED=' + JSON.stringify(failed));

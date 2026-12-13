@@ -266,8 +266,10 @@
     window.addEventListener('scroll', onReposition, true);
     window.addEventListener('resize', onReposition);
 
-    // 初次挂载时若光标已在 # 后（例如编辑态回填内容），立即检测
-    refresh();
+    // 不在挂载时自动检测光标：进入编辑时光标默认落在内容末尾，若末尾恰好是 #标签
+    // 就会立刻弹出下拉（用户 2026-12-13 报「点编辑后标签下拉自己弹出来」）。
+    // 下拉只由用户主动行为触发：input / compositionend（打字、工具栏 # 按钮）
+    // 或下拉已打开时的光标移动；挂载本身不算用户意图。
 
     return function detach() {
       if (detached) return;

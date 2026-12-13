@@ -390,8 +390,9 @@
     window.addEventListener('scroll', onReposition, true);
     window.addEventListener('resize', onReposition);
 
-    // 初次挂载时若光标已在 @ 后（例如编辑态回填内容），立即检测
-    refresh();
+    // 不在挂载时自动检测光标：进入编辑时光标默认落在内容末尾，若末尾恰好是 @昵称
+    // 会立刻弹出联系人下拉（与 #标签 下拉同一类问题，2026-12-13 一并对齐）。
+    // 下拉只由用户主动输入触发；挂载本身不算用户意图。
 
     var handle = {
       // qz CLI 登录成功：丢掉旧缓存与重试冷却；若用户此刻正在 @ 输入态，立即重新拉取

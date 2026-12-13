@@ -198,6 +198,31 @@ test('attach: Esc 关闭且不触发编辑器行为', () => {
   assert.ok(box.classList.contains('hidden'), 'Esc 关闭下拉');
 });
 
+test('attach: 挂载时光标停在已有 #标签 末尾不自动弹下拉（进入编辑不算用户意图）', () => {
+  resetBody();
+  // 真实场景：编辑回填内容，末尾恰好是 #标签，光标默认落在末尾
+  const composer = makeComposer('我要用AI做漫剧，做短视频。好好干。 #短视频');
+  attach(composer, { getTags: () => ALL_TAGS.concat('短视频') });
+  assert.strictEqual(bodyEl.childNodes.length, 0, '挂载不应创建浮层');
+  // 光标移动（selectionchange）也不得重开
+  setCaretRect({ left: 150, top: 300, bottom: 330, width: 0, height: 0 }, composer.el);
+  fireDoc('selectionchange');
+  assert.strictEqual(bodyEl.childNodes.length, 0, '光标移动不重开');
+});
+
+test('attach: 挂载后在标签末尾继续输入才弹下拉（按钮/打字功能未被误伤）', () => {
+  resetBody();
+  const composer = makeComposer('做短视频。好好干。 #短');
+  attach(composer, { getTags: () => ALL_TAGS.concat('短视频') });
+  assert.strictEqual(bodyEl.childNodes.length, 0, '挂载不弹');
+  composer._set('做短视频。好好干。 #短视', '做短视频。好好干。 #短视'.length);
+  fire(composer.el, 'input');
+  assert.strictEqual(bodyEl.childNodes.length, 1, '用户输入后才创建浮层');
+  const box = bodyEl.childNodes[0];
+  assert.ok(!box.classList.contains('hidden'), '浮层可见');
+  assert.strictEqual(box.querySelectorAll('.tag-suggest-item')[0].dataset.tag, '短视频', '按已输入字符筛选');
+});
+
 test('attach: 标签数据为空时显示「暂无标签」空态', () => {
   resetBody();
   const composer = makeComposer('#');
