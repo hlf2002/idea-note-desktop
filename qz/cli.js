@@ -308,6 +308,7 @@ class QzCli {
     this._defaultAgent = null;
     // 转发面板的会话候选池也按账号缓存，换账号后必须重读
     this._convPool = null;
+    this._friendAgentCache = null;
     // 登录成功说明候选本身能用：把此前因冷启动/超时误标的坏候选一并恢复
     if (this._badBins) this._badBins.clear();
     return this;
@@ -520,9 +521,10 @@ class QzCli {
       // 候选池里没有命中（Windows 只有最近 30 条；mac 也可能没同步到新会话）→ CLI 反查
       if (query && !list.length) {
         const extra = await this._searchConversationsByCli(query, limit);
-        list = filterConversations(extra, query, limit);
+        list = filterConversations(await this._dedupeConversations(extra), query, limit);
       }
-      return { ok: true, conversations: list };
+      // 内部去重字段不下发给渲染层
+      return { ok: true, conversations: list.map(toPublicConversation) };
     } catch (err) {
       this._log('读取会话列表失败: ' + ((err && err.message) || err));
       return { ok: false, conversations: [], error: '读取会话列表失败' };
@@ -540,9 +542,90 @@ class QzCli {
     const ownerUid = await this._ownerUid();
     if (!ownerUid) return [];
     const fromDb = await this._conversationsFromDb(ownerUid, nowMs);
-    const list = fromDb && fromDb.length ? fromDb : await this._conversationsFromCli();
+    const raw = fromDb && fromDb.length ? fromDb : await this._conversationsFromCli();
+    // 同一对方的多个会话（每个助理一条）合并成一条，否则列表里会出现一串同名「黄捷」
+    const list = await this._dedupeConversations(raw);
     this._convPool = { ts: Date.now(), list };
     return list;
+  }
+
+  /**
+   * 单聊去重：同一个人只保留一条会话。
+   *
+   * 背景（用户 2026-12-17 实报「选了转发给黄捷却发到别处」）：Q助理里同一个联系人会因「助理」不同
+   * 存在多个会话（「和 LosNadie 的会话」「和 日常任务项目小助理 的会话」…），其中还混着业务通知会话。
+   * 用户在 App 里日常看到的，是「我的默认助理 + 对方默认助理」那一条；转发必须落到同一条，
+   * 否则消息发进了别的会话，用户回 App 里看不到 = 以为没发出去。
+   *
+   * 选优规则（与 @ 通知 pickConversation 同源）：组内先筛「我方 agent = 我的默认助理」，
+   * 再筛「对方 agent = 对方默认助理」；仍有多条或无匹配时取最近沟通的一条。
+   * 群聊 / 助理会话（无对方 uid）原样保留。
+   * @param {Array} list
+   * @returns {Promise<Array>}
+   */
+  async _dedupeConversations(list) {
+    const arr = Array.isArray(list) ? list : [];
+    const byUid = new Map();
+    const out = [];
+    for (const c of arr) {
+      if (!c) continue;
+      if (c.isGroup || !c.otherUid) { out.push(c); continue; }
+      const key = String(c.otherUid);
+      if (!byUid.has(key)) byUid.set(key, []);
+      byUid.get(key).push(c);
+    }
+    if (!byUid.size) return out;
+    const myAgentId = await this.myDefaultAgentId().catch(() => '');
+
+    // 第一轮：只靠「我方默认助理」筛选，能定下来就不必查对方资料（省掉绝大多数 CLI 调用）
+    const groups = [];
+    const needQuery = [];
+    for (const [uid, group] of byUid) {
+      if (group.length === 1) { out.push(group[0]); continue; }
+      let cands = group;
+      if (myAgentId) {
+        const mine = cands.filter((c) => String(c.ownerAgentId || '') === String(myAgentId));
+        if (mine.length) cands = mine;
+      }
+      groups.push({ uid, cands });
+      if (cands.length > 1) needQuery.push(uid);
+    }
+
+    // 第二轮：并发查「对方默认助理」（每个联系人只查一次，_friendAgentIdCached 进程内缓存）
+    const friendAgents = new Map();
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < needQuery.length) {
+        const uid = needQuery[cursor++];
+        friendAgents.set(uid, await this._friendAgentIdCached(uid));
+      }
+    };
+    if (needQuery.length) {
+      await Promise.all(new Array(Math.min(CONV_PROFILE_CONCURRENCY, needQuery.length)).fill(0).map(worker));
+    }
+
+    for (const g of groups) {
+      let cands = g.cands;
+      const friendAgent = friendAgents.get(g.uid);
+      if (friendAgent && cands.length > 1) {
+        const best = cands.filter((c) => String(c.otherAgentId || '') === String(friendAgent));
+        if (best.length) cands = best;
+      }
+      cands.sort((a, b) => compareConversationTs(b.lastTs, a.lastTs));
+      out.push(cands[0]);
+    }
+    return out;
+  }
+
+  /** 对方默认助理 agent.id（进程内缓存：去重时同一个联系人只查一次 user search） */
+  async _friendAgentIdCached(uid) {
+    if (!this._friendAgentCache) this._friendAgentCache = new Map();
+    const key = String(uid);
+    if (this._friendAgentCache.has(key)) return this._friendAgentCache.get(key);
+    let id = '';
+    try { id = await this.friendAgentId(key); } catch (_e) { id = ''; }
+    this._friendAgentCache.set(key, id);
+    return id;
   }
 
   /**
@@ -1005,6 +1088,7 @@ function toConversationItem(prof, fallbackId, ownerUid) {
   if (!conversationId) return null;
   const isGroup = Number(conv.is_group) === 1;
   const users = Array.isArray(prof.users) ? prof.users.filter((u) => u && (u.uid || u.nickname)) : [];
+  const mine = users.find((u) => ownerUid && String(u.uid) === String(ownerUid)) || null;
   const others = users.filter((u) => !ownerUid || String(u.uid) !== String(ownerUid));
   const members = users
     .map((u) => String(u.link_name || u.nickname || ''))
@@ -1012,6 +1096,10 @@ function toConversationItem(prof, fallbackId, ownerUid) {
   let title = '';
   let avatar = '';
   let subtitle = '';
+  // 单聊去重用的内部字段（渲染层不用，IPC 返回前会裁掉）
+  let otherUid = '';
+  let ownerAgentId = mine && mine.agent && mine.agent.id != null ? String(mine.agent.id) : '';
+  let otherAgentId = '';
   if (isGroup) {
     title = String(conv.name || conv.team_name || '群聊');
     avatar = String(conv.avatar || '');
@@ -1019,6 +1107,8 @@ function toConversationItem(prof, fallbackId, ownerUid) {
   } else {
     const other = others[0];
     if (other) {
+      otherUid = String(other.uid || '');
+      otherAgentId = other.agent && other.agent.id != null ? String(other.agent.id) : '';
       title = String(other.link_name || other.nickname || 'Q助理用户');
       avatar = String(other.avatar || '');
       const agentTitle = other.agent && other.agent.title ? String(other.agent.title) : '';
@@ -1048,7 +1138,32 @@ function toConversationItem(prof, fallbackId, ownerUid) {
       }
     }
   }
-  return { conversationId, title, subtitle, isGroup, avatar, members, lastTs: '' };
+  return { conversationId, title, subtitle, isGroup, avatar, members, lastTs: '', otherUid, ownerAgentId, otherAgentId };
+}
+
+/**
+ * 两个「最近沟通时间」（19 位微秒的字符串/数字）比较：a>b 返回 1，a<b 返回 -1，相等 0。
+ * 无时间的算最小；用 BigInt 比较，避免字符串长度不同时按字典序排错。
+ */
+function compareConversationTs(a, b) {
+  const toNum = (s) => {
+    if (s == null || s === '') return null;
+    try { return BigInt(String(s)); } catch (_e) { return null; }
+  };
+  const ta = toNum(a);
+  const tb = toNum(b);
+  if (ta == null && tb == null) return 0;
+  if (ta == null) return -1;
+  if (tb == null) return 1;
+  if (ta === tb) return 0;
+  return ta > tb ? 1 : -1;
+}
+
+/** 下发给渲染层的会话项：裁掉去重用的内部字段 */
+function toPublicConversation(c) {
+  if (!c || typeof c !== 'object') return c;
+  const { otherUid, ownerAgentId, otherAgentId, ...rest } = c;
+  return rest;
 }
 
 /**
@@ -1306,6 +1421,8 @@ module.exports = {
   parseConversationProfiles,
   filterConversations,
   normalizeSearchConversations,
+  compareConversationTs,
+  toPublicConversation,
   bundledCliEntry,
   stripAnsi,
   extractQrBlock,

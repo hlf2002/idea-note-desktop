@@ -22,6 +22,8 @@ const {
   parseConversationProfiles,
   filterConversations,
   normalizeSearchConversations,
+  compareConversationTs,
+  toPublicConversation,
   bundledCliEntry,
   stripAnsi,
   extractQrBlock,
@@ -931,6 +933,72 @@ test('shareToConversation: 缺会话 id 不发请求', async () => {
   const r = await cli.shareToConversation('', 'x', '我', '');
   assert.strictEqual(r.ok, false);
   assert.strictEqual(sent, 0);
+});
+
+// ============ 转发列表单聊去重（用户 2026-12-17 报「选黄捷却发到别处」的回归闸门） ============
+test('_dedupeConversations: 同一对方只保留「双方默认助理」那条会话', async () => {
+  const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgentId = async () => '1';
+  cli._friendAgentIdCached = async () => '491';
+  const list = [
+    { conversationId: 'otherAssistant', isGroup: false, otherUid: 'u2', ownerAgentId: '1', otherAgentId: '699', lastTs: '300', title: '黄捷' },
+    { conversationId: 'defaultBoth', isGroup: false, otherUid: 'u2', ownerAgentId: '1', otherAgentId: '491', lastTs: '100', title: '黄捷' },
+    { conversationId: 'notMyAssistant', isGroup: false, otherUid: 'u2', ownerAgentId: '421', otherAgentId: '491', lastTs: '900', title: '黄捷' },
+    { conversationId: 'group1', isGroup: true, title: '项目群' },
+    { conversationId: 'assistantSelf', isGroup: false, title: '我的助理会话' }
+  ];
+  const out = await cli._dedupeConversations(list);
+  assert.deepStrictEqual(out.map((c) => c.conversationId).sort(), ['assistantSelf', 'defaultBoth', 'group1'].sort());
+});
+
+test('_dedupeConversations: 没有双方默认助理会话时回退到最近沟通的一条', async () => {
+  const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgentId = async () => '1';
+  cli._friendAgentIdCached = async () => '999';
+  const out = await cli._dedupeConversations([
+    { conversationId: 'a', isGroup: false, otherUid: 'u2', ownerAgentId: '1', otherAgentId: '491', lastTs: '100' },
+    { conversationId: 'b', isGroup: false, otherUid: 'u2', ownerAgentId: '1', otherAgentId: '699', lastTs: '200' }
+  ]);
+  assert.deepStrictEqual(out.map((c) => c.conversationId), ['b']);
+});
+
+test('_dedupeConversations: 我的默认助理查不到时也按最近沟通兜底，不丢会话', async () => {
+  const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgentId = async () => '';
+  cli._friendAgentIdCached = async () => '';
+  const out = await cli._dedupeConversations([
+    { conversationId: 'a', isGroup: false, otherUid: 'u2', ownerAgentId: '1', otherAgentId: '491', lastTs: '100' },
+    { conversationId: 'b', isGroup: false, otherUid: 'u2', ownerAgentId: '421', otherAgentId: '491', lastTs: '900' }
+  ]);
+  assert.deepStrictEqual(out.map((c) => c.conversationId), ['b']);
+});
+
+test('_dedupeConversations: 不同的人和群聊互不影响', async () => {
+  const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgentId = async () => '1';
+  cli._friendAgentIdCached = async () => '491';
+  const out = await cli._dedupeConversations([
+    { conversationId: 'u2a', isGroup: false, otherUid: 'u2', ownerAgentId: '1', otherAgentId: '491', lastTs: '100' },
+    { conversationId: 'u3a', isGroup: false, otherUid: 'u3', ownerAgentId: '1', otherAgentId: '500', lastTs: '200' }
+  ]);
+  assert.strictEqual(out.length, 2);
+});
+
+test('compareConversationTs: 19 位与 12 位按数值比较（不是字典序）', () => {
+  assert.strictEqual(compareConversationTs('1797329225930123000', '999999999999'), 1);
+  assert.strictEqual(compareConversationTs('100', '200'), -1);
+  assert.strictEqual(compareConversationTs('200', '200'), 0);
+  assert.strictEqual(compareConversationTs('', '200'), -1, '无时间的算最小');
+  assert.strictEqual(compareConversationTs('200', ''), 1);
+  assert.strictEqual(compareConversationTs('', ''), 0);
+});
+
+test('toPublicConversation: 去重内部字段不下发给渲染层', () => {
+  const pub = toPublicConversation({
+    conversationId: 'c1', title: '黄捷', isGroup: false,
+    otherUid: 'u2', ownerAgentId: '1', otherAgentId: '491'
+  });
+  assert.deepStrictEqual(Object.keys(pub).sort(), ['conversationId', 'isGroup', 'title']);
 });
 
 test('listRecentConversations: 默认返回最近 10 条，query 在候选池上过滤', async () => {
