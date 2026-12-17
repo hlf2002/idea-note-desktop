@@ -461,6 +461,28 @@ html, body {
   overflow-y: auto;
 }
 .tag-suggest.hidden { display: none; }
+/* @ 联想下拉顶部搜索框（用户 2026-12-17 要求）：sticky 固定在滚动区顶部，列表滚动时始终可见 */
+.at-suggest-search-row {
+  position: sticky;
+  top: 0;
+  z-index: 2;
+  background: #fffdf7;
+  padding: 2px 2px 6px;
+  margin-bottom: 4px;
+  border-bottom: 1px solid #efe3c9;
+}
+.at-suggest-search {
+  width: 100%;
+  height: 28px;
+  padding: 0 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: #fff;
+  color: var(--text);
+  font-size: 12.5px;
+  outline: none;
+}
+.at-suggest-search:focus { border-color: #c8a179; }
 .tag-suggest-item {
   display: flex;
   align-items: center;

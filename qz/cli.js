@@ -566,16 +566,40 @@ class QzCli {
   async _dedupeConversations(list) {
     const arr = Array.isArray(list) ? list : [];
     const byUid = new Map();
+    const bySelf = new Map();
     const out = [];
     for (const c of arr) {
       if (!c) continue;
-      if (c.isGroup || !c.otherUid) { out.push(c); continue; }
-      const key = String(c.otherUid);
-      if (!byUid.has(key)) byUid.set(key, []);
-      byUid.get(key).push(c);
+      if (c.isGroup) { out.push(c); continue; }
+      if (c.otherUid) {
+        const key = String(c.otherUid);
+        if (!byUid.has(key)) byUid.set(key, []);
+        byUid.get(key).push(c);
+        continue;
+      }
+      if (c.selfKey) {
+        const key = String(c.selfKey);
+        if (!bySelf.has(key)) bySelf.set(key, []);
+        bySelf.get(key).push(c);
+        continue;
+      }
+      out.push(c);
+    }
+    // 助理会话（只有自己 + 助理）：同一个助理每次「新建对话」都是新会话，
+    // 缓存里会有几十条同名「我的助理会话」，只保留最近沟通的一条。
+    // 标题统一用「当前」助理名：会话档案存的是当时的快照名（默认助理 agent.id=1 既有「官方产品经理」
+    // 也有改名后的「李青蓝」），不统一会出现「搜李青蓝一条都搜不到」或一搜一长列同名。
+    const myAgent = await this.myDefaultAgent().catch(() => null);
+    for (const [key, group] of bySelf) {
+      group.sort((a, b) => compareConversationTs(b.lastTs, a.lastTs));
+      const best = group[0];
+      const renamed = myAgent && myAgent.title && key === 'agent:' + String(myAgent.id)
+        ? { ...best, title: String(myAgent.title) }
+        : best;
+      out.push(renamed);
     }
     if (!byUid.size) return out;
-    const myAgentId = await this.myDefaultAgentId().catch(() => '');
+    const myAgentId = myAgent ? myAgent.id : '';
 
     // 第一轮：只靠「我方默认助理」筛选，能定下来就不必查对方资料（省掉绝大多数 CLI 调用）
     const groups = [];
@@ -1109,6 +1133,8 @@ function toConversationItem(prof, fallbackId, ownerUid, memberCount) {
   let otherUid = '';
   let ownerAgentId = mine && mine.agent && mine.agent.id != null ? String(mine.agent.id) : '';
   let otherAgentId = '';
+  // 「只有自己的会话」（与助理/电脑机器人的对话）去重键：同一个助理会随「新建对话」产生大量会话
+  let selfKey = '';
   if (isGroup) {
     title = String(conv.name || conv.team_name || '群聊');
     avatar = String(conv.avatar || '');
@@ -1124,9 +1150,10 @@ function toConversationItem(prof, fallbackId, ownerUid, memberCount) {
       const agentTitle = other.agent && other.agent.title ? String(other.agent.title) : '';
       subtitle = agentTitle ? '和 ' + agentTitle + ' 的会话' : '单聊';
     } else {
-      // 只有自己的会话：Q助理电脑机器人用助理名 + 电脑名；自家助理私聊用助理名兜底
-      const mine = users[0] || {};
-      const agent = mine.agent && typeof mine.agent === 'object' ? mine.agent : null;
+      // 只有自己的会话：Q助理电脑机器人用助理名 + 电脑名；自家助理私聊用助理名兜底。
+      // 同一个助理每次「新建对话」都会生成新会话，所以这里给 selfKey 供去重（只留最近一条）。
+      const self = mine || users[0] || {};
+      const agent = self.agent && typeof self.agent === 'object' ? self.agent : null;
       const agentTitle = agent && agent.title ? String(agent.title) : '';
       const assistantName = conv.assistant_name ? String(conv.assistant_name) : '';
       const computerName = conv.computer_name ? String(conv.computer_name) : '';
@@ -1134,10 +1161,12 @@ function toConversationItem(prof, fallbackId, ownerUid, memberCount) {
         title = assistantName;
         avatar = String(conv.assistant_avatar || (agent && agent.avatar) || '');
         subtitle = computerName ? 'Q助理电脑机器人 · ' + computerName : 'Q助理电脑机器人';
+        selfKey = 'bot:' + assistantName;
       } else if (agentTitle) {
         title = agentTitle;
         avatar = String((agent && agent.avatar) || conv.avatar || '');
         subtitle = '我的助理会话';
+        selfKey = 'agent:' + (agent && agent.id != null ? String(agent.id) : agentTitle);
       } else {
         // 既没有对方、也没有助理名/会话名：无法识别转发目标，不展示（否则列表里全是「我的会话」）
         const named = String(conv.name || '').trim();
@@ -1145,10 +1174,11 @@ function toConversationItem(prof, fallbackId, ownerUid, memberCount) {
         title = named;
         avatar = String(conv.avatar || '');
         subtitle = '我的会话';
+        selfKey = 'name:' + named;
       }
     }
   }
-  return { conversationId, title, subtitle, isGroup, avatar, members, lastTs: '', otherUid, ownerAgentId, otherAgentId };
+  return { conversationId, title, subtitle, isGroup, avatar, members, lastTs: '', otherUid, ownerAgentId, otherAgentId, selfKey };
 }
 
 /**
@@ -1172,7 +1202,7 @@ function compareConversationTs(a, b) {
 /** 下发给渲染层的会话项：裁掉去重用的内部字段 */
 function toPublicConversation(c) {
   if (!c || typeof c !== 'object') return c;
-  const { otherUid, ownerAgentId, otherAgentId, ...rest } = c;
+  const { otherUid, ownerAgentId, otherAgentId, selfKey, ...rest } = c;
   return rest;
 }
 

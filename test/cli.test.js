@@ -963,6 +963,7 @@ test('shareToConversation: 缺会话 id 不发请求', async () => {
 // ============ 转发列表单聊去重（用户 2026-12-17 报「选黄捷却发到别处」的回归闸门） ============
 test('_dedupeConversations: 同一对方只保留「双方默认助理」那条会话', async () => {
   const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgent = async () => ({ id: '1', title: '李青蓝' });
   cli.myDefaultAgentId = async () => '1';
   cli._friendAgentIdCached = async () => '491';
   const list = [
@@ -978,6 +979,7 @@ test('_dedupeConversations: 同一对方只保留「双方默认助理」那条�
 
 test('_dedupeConversations: 没有双方默认助理会话时回退到最近沟通的一条', async () => {
   const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgent = async () => ({ id: '1', title: '李青蓝' });
   cli.myDefaultAgentId = async () => '1';
   cli._friendAgentIdCached = async () => '999';
   const out = await cli._dedupeConversations([
@@ -989,6 +991,7 @@ test('_dedupeConversations: 没有双方默认助理会话时回退到最近沟�
 
 test('_dedupeConversations: 我的默认助理查不到时也按最近沟通兜底，不丢会话', async () => {
   const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgent = async () => null;
   cli.myDefaultAgentId = async () => '';
   cli._friendAgentIdCached = async () => '';
   const out = await cli._dedupeConversations([
@@ -1000,6 +1003,7 @@ test('_dedupeConversations: 我的默认助理查不到时也按最近沟通兜�
 
 test('_dedupeConversations: 不同的人和群聊互不影响', async () => {
   const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgent = async () => ({ id: '1', title: '李青蓝' });
   cli.myDefaultAgentId = async () => '1';
   cli._friendAgentIdCached = async () => '491';
   const out = await cli._dedupeConversations([
@@ -1007,6 +1011,53 @@ test('_dedupeConversations: 不同的人和群聊互不影响', async () => {
     { conversationId: 'u3a', isGroup: false, otherUid: 'u3', ownerAgentId: '1', otherAgentId: '500', lastTs: '200' }
   ]);
   assert.strictEqual(out.length, 2);
+});
+
+test('toConversationItem: 只有自己的助理会话带 selfKey（同助理多个会话可去重）', () => {
+  const agentItem = toConversationItem({
+    conversation: { conversation_id: 's1', is_group: 0 },
+    users: [{ uid: OWNER, nickname: '我', agent: { id: 1, title: '李青蓝' } }]
+  }, 's1', OWNER);
+  assert.strictEqual(agentItem.selfKey, 'agent:1');
+  const botItem = toConversationItem({
+    conversation: { conversation_id: 'b1', is_group: 0, assistant_name: 'Cindy-总经理助理', computer_name: '公司m4' },
+    users: [{ uid: OWNER, nickname: '我' }]
+  }, 'b1', OWNER);
+  assert.strictEqual(botItem.selfKey, 'bot:Cindy-总经理助理');
+});
+
+test('_dedupeConversations: 同一助理的多个「我的助理会话」只保留最近一条', async () => {
+  const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgent = async () => ({ id: '1', title: '李青蓝' });
+  cli._friendAgentIdCached = async () => '';
+  const mk = (id, ts) => ({ conversationId: id, isGroup: false, title: '李青蓝', subtitle: '我的助理会话', selfKey: 'agent:1', lastTs: ts });
+  const out = await cli._dedupeConversations([mk('a', '100'), mk('b', '900'), mk('c', '500')]);
+  assert.deepStrictEqual(out.map((c) => c.conversationId), ['b'], '同一个助理只留最近沟通的那条');
+});
+
+test('_dedupeConversations: 不同助理的会话各自保留一条', async () => {
+  const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgent = async () => ({ id: '1', title: '李青蓝' });
+  cli._friendAgentIdCached = async () => '';
+  const out = await cli._dedupeConversations([
+    { conversationId: 'a1', isGroup: false, selfKey: 'agent:1', lastTs: '100' },
+    { conversationId: 'a2', isGroup: false, selfKey: 'agent:1', lastTs: '300' },
+    { conversationId: 'b1', isGroup: false, selfKey: 'agent:421', lastTs: '200' }
+  ]);
+  assert.deepStrictEqual(out.map((c) => c.conversationId).sort(), ['a2', 'b1'].sort());
+});
+
+test('_dedupeConversations: 我的默认助理会话标题统一成当前名（历史快照名不残留）', async () => {
+  const cli = new QzCli({ binPath: '/fake/qz' });
+  cli.myDefaultAgent = async () => ({ id: '1', title: '李青蓝' });
+  cli._friendAgentIdCached = async () => '';
+  const out = await cli._dedupeConversations([
+    { conversationId: 'newer', isGroup: false, title: '官方产品经理', subtitle: '我的助理会话', selfKey: 'agent:1', lastTs: '1797378601938599400' },
+    { conversationId: 'older', isGroup: false, title: '李青蓝', subtitle: '我的助理会话', selfKey: 'agent:1', lastTs: '1790646227168592100' }
+  ]);
+  assert.strictEqual(out.length, 1);
+  assert.strictEqual(out[0].conversationId, 'newer');
+  assert.strictEqual(out[0].title, '李青蓝', '必须用当前助理名，否则搜「李青蓝」一条都搜不到');
 });
 
 test('compareConversationTs: 19 位与 12 位按数值比较（不是字典序）', () => {

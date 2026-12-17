@@ -911,11 +911,46 @@ const QR_SAMPLE = [
         // 可见高度不超过 10 行：clientHeight ≤ 10 × 行高 + 浮层上下 padding 12px
         if (atBox && firstName) {
           const rowH = firstName.offsetHeight;
+          const searchRowEl = atBox.querySelector('.at-suggest-search-row');
+          const searchH = searchRowEl ? searchRowEl.offsetHeight : 0;
           out.atRowHeight = rowH;
+          out.atSearchRowH = searchH;
           out.atClientHeight = atBox.clientHeight;
-          out.atVisibleRowsOk = atBox.clientHeight <= 10 * rowH + 12 + 1; // +1 容忍取整
+          // 浮层高度上限 = 10 行 + 上下 padding + 常驻搜索行
+          out.atVisibleRowsOk = atBox.clientHeight <= 10 * rowH + 12 + searchH + 1; // +1 容忍取整
           out.atScrollable = atBox.scrollHeight > atBox.clientHeight; // 20 项 > 10 行可见 → 应可滚动
         }
+        // 浮层内搜索框（用户 2026-12-17 要求）：不依赖正文继续输入，直接在浮层里搜
+        if (atBox) {
+          const searchEl = atBox.querySelector('.at-suggest-search');
+          out.atSearchExists = !!searchEl;
+          if (searchEl) {
+            searchEl.focus();
+            searchEl.value = 'Pitt';
+            searchEl.dispatchEvent(new Event('input', { bubbles: true }));
+            await wait(250);
+            out.atStillShownWhileTyping = !atBox.classList.contains('hidden');
+            out.atSearchItems = atBox.querySelectorAll('.tag-suggest-item').length;
+            out.atSearchFirst = atBox.querySelector('.tag-suggest-item') ? atBox.querySelector('.tag-suggest-item').textContent : '';
+            // Enter 确认：用打开时记录的锚点替换，正文应变成「 @Pitt 」
+            searchEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+            await wait(250);
+            out.atSearchPickedText = composerEl.textContent;
+            out.atClosedAfterSearchPick = atBox.classList.contains('hidden');
+            // 关闭后搜索词必须清空，否则下次打开会沿用旧关键字
+            out.atSearchCleared = searchEl.value === '';
+          }
+        }
+        // 重新打开一次，为后面的 Esc 断言保留原有场景
+        composerEl.focus();
+        const selR = window.getSelection();
+        const rangeR = document.createRange();
+        rangeR.selectNodeContents(composerEl);
+        rangeR.collapse(false);
+        selR.removeAllRanges();
+        selR.addRange(rangeR);
+        document.execCommand('insertText', false, ' @');
+        await wait(400);
         if (atBox) {
           // Esc 关闭：onKeydown 监听在 composer.el（捕获阶段），必须 dispatch 到输入框
           composerEl.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
@@ -1574,6 +1609,14 @@ const QR_SAMPLE = [
         && /已转发到/.test(String(shareStep.toastText || '')),
       c135: shareStep.emptyItems === 0 && /没有匹配的会话/.test(String(shareStep.emptyText || '')),
       c136: shareStep.closedByEsc === true && !shareStep.err,
+      // @ 下拉搜索框（用户 2026-12-17 要求）：在浮层里直接搜，不靠正文继续输入
+      c139: atResult.atSearchExists === true
+        && atResult.atStillShownWhileTyping === true          // 在搜索框里打字不会把下拉关掉
+        && atResult.atSearchItems === 1                        // 25 个联系人里只有 Pitt 命中
+        && /Pitt/.test(String(atResult.atSearchFirst || '')),
+      c140: /@Pitt\s*$/.test(String(atResult.atSearchPickedText || ''))  // 用打开时的锚点插入，位置不丢
+        && atResult.atClosedAfterSearchPick === true
+        && atResult.atSearchCleared === true,
       // 输入框位置稳定：列表 10 条 / 1 条 / 0 条（含无命中空态）时位置必须一致，不能上下串
       c137: Number.isFinite(shareStep.searchTopFull)
         && Math.abs(shareStep.searchTopFull - shareStep.searchTopFiltered) < 1

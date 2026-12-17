@@ -156,6 +156,11 @@
     }
 
     var box = null;        // 浮层元素（fixed 定位，挂在 body，独立于编辑器 DOM，reflow 不破坏）
+    var searchRow = null;  // 顶部搜索行（常驻，不随列表重建，否则打字时焦点会丢）
+    var searchInput = null;
+    var itemsWrap = null;  // 列表容器（只重建它）
+    var searchQuery = '';  // 搜索框里的关键字（独立于正文 @ 后的片段）
+    var anchor = null;     // 替换区间快照 { start, end }：点搜索框后编辑器选区会移走，插入时靠它
     var queryState = null; // 当前 { query, start }
     var activeIndex = 0;
     var contacts = null;   // 已加载的联系人缓存（只在拿到非空列表时缓存）
@@ -179,6 +184,51 @@
         pick();
       });
       return box;
+    }
+
+    /** 浮层内部结构：顶部搜索框 + 下方列表容器（列表重建时不动搜索框，保证输入焦点不丢） */
+    function ensureParts() {
+      ensureBox();
+      if (itemsWrap) return;
+      searchRow = document.createElement('div');
+      searchRow.className = 'at-suggest-search-row';
+      searchInput = document.createElement('input');
+      searchInput.type = 'text';
+      searchInput.className = 'at-suggest-search';
+      searchInput.placeholder = '搜索联系人';
+      searchInput.setAttribute('autocomplete', 'off');
+      searchInput.setAttribute('spellcheck', 'false');
+      // box 上统一 mousedown preventDefault（防止点浮层让编辑器失焦）：搜索框要能聚焦，先拦住冒泡
+      searchInput.addEventListener('mousedown', function (e) { e.stopPropagation(); });
+      searchInput.addEventListener('input', function () {
+        searchQuery = searchInput.value;
+        if (!queryState) return;
+        var list = limitContacts(filterContacts(contacts || [], effectiveQuery()), MAX_ITEMS);
+        render(list, list.length ? '' : (contacts && contacts.length ? '没有匹配的联系人' : emptyTextNow()));
+        position();
+      });
+      searchInput.addEventListener('keydown', onSearchKeydown);
+      searchRow.appendChild(searchInput);
+      box.appendChild(searchRow);
+      itemsWrap = document.createElement('div');
+      itemsWrap.className = 'at-suggest-items';
+      box.appendChild(itemsWrap);
+    }
+
+    /** 当前生效的过滤关键字：搜索框有内容优先，否则用正文里 @ 之后已输入的片段 */
+    function effectiveQuery() {
+      var s = String(searchQuery == null ? '' : searchQuery).trim();
+      if (s) return s;
+      return queryState ? String(queryState.query || '') : '';
+    }
+
+    /** 搜索框内的键盘操作与正文一致：↑/↓ 选择、Enter 确认、Esc 关闭 */
+    function onSearchKeydown(e) {
+      if (!box || box.classList.contains('hidden')) return;
+      if (e.key === 'ArrowDown') { e.preventDefault(); e.stopPropagation(); move(1); }
+      else if (e.key === 'ArrowUp') { e.preventDefault(); e.stopPropagation(); move(-1); }
+      else if (e.key === 'Enter') { e.preventDefault(); e.stopPropagation(); pick(); }
+      else if (e.key === 'Escape') { e.preventDefault(); e.stopPropagation(); close(); composer.focus(); }
     }
 
     /** 光标（插入符）的视口矩形；无选区或选区不在输入框内时返回 null */
@@ -207,18 +257,21 @@
       // 可见高度最多 10 行（量首行 item 高度 + 浮层上下 padding 12px），且不超出视口
       var first = box.querySelector('.tag-suggest-item');
       var rowH = first && first.offsetHeight ? first.offsetHeight : ROW_HEIGHT_FALLBACK;
-      var tenRows = rowH * MAX_VISIBLE_ROWS + 12;
+      // 搜索行常驻在顶部，算可用高度时要扣掉它，否则 10 行会被顶出视口
+      var searchH = searchRow && searchRow.offsetHeight ? searchRow.offsetHeight : 0;
+      var tenRows = rowH * MAX_VISIBLE_ROWS + 12 + searchH;
       var viewportMax = window.innerHeight - top - 12;
       box.style.maxHeight = Math.max(120, Math.min(tenRows, viewportMax)) + 'px';
     }
 
     function render(list, emptyText) {
-      box.innerHTML = '';
+      ensureParts();
+      itemsWrap.innerHTML = '';
       if (!list.length) {
         var empty = document.createElement('div');
         empty.className = 'tag-suggest-empty';
         empty.textContent = emptyText || '没有匹配的联系人';
-        box.appendChild(empty);
+        itemsWrap.appendChild(empty);
         return;
       }
       list.forEach(function (c, idx) {
@@ -248,14 +301,17 @@
           relSpan.textContent = rel;
           item.appendChild(relSpan);
         }
-        box.appendChild(item);
+        itemsWrap.appendChild(item);
       });
     }
 
     function open(list, state, emptyText) {
-      ensureBox();
+      ensureParts();
       queryState = state;
       activeIndex = 0;
+      // 记录「@ 起点 → 光标」区间：用户点搜索框后编辑器选区会移走，
+      // 确认联系人时靠这份快照替换，避免在搜索框里打字就把插入位置弄丢
+      anchor = { start: state.start, end: composer.caretOffset() };
       render(list, emptyText);
       box.classList.remove('hidden');
       position();
@@ -263,6 +319,9 @@
 
     function close() {
       queryState = null;
+      anchor = null;
+      searchQuery = '';
+      if (searchInput) searchInput.value = '';
       if (box) box.classList.add('hidden');
     }
 
@@ -280,8 +339,9 @@
       if (!item) { close(); return; }
       var name = item.dataset.name || '';
       if (!name) { close(); return; } // 无昵称也无备注：插入空 @ 没有意义
-      var end = composer.caretOffset();
-      composer.replaceText(queryState.start, end, '@' + name + ' ');
+      var start = anchor && typeof anchor.start === 'number' ? anchor.start : queryState.start;
+      var end = anchor && typeof anchor.end === 'number' ? anchor.end : composer.caretOffset();
+      composer.replaceText(start, end, '@' + name + ' ');
       // 记住「用户到底选了哪个账号」：正文里只有昵称文本，同名不同 Q助理账号时
       // 通知环节只能靠这份映射判定，否则会按 friend list 顺序随机发给另一个人。
       if (typeof opts.onPick === 'function' && item.dataset.uid) {
@@ -294,7 +354,7 @@
     /** 联系人准备就绪后按当前 query 刷新列表；加载失败显示占位 */
     function renderWithContacts(state) {
       if (detached || !queryState || queryState.start !== state.start) return; // 光标已移动，丢弃过期结果
-      var list = limitContacts(filterContacts(contacts, state.query), MAX_ITEMS);
+      var list = limitContacts(filterContacts(contacts, effectiveQuery()), MAX_ITEMS);
       if (list.length) open(list, state);
       else open([], state, contacts && contacts.length ? '没有匹配的联系人' : emptyTextNow());
     }
@@ -358,6 +418,9 @@
         if (detached) return;
         // 下拉处于关闭状态（Esc/失焦/选中后）时，光标移动不重新打开
         if (!box || box.classList.contains('hidden')) return;
+        // 正在搜索框里打字：选区必然不在编辑器内，此时不能当成「光标离开 @ 输入态」
+        var ae = document.activeElement;
+        if (ae && box && box.contains(ae)) return;
         var sel = window.getSelection();
         if (!sel || !sel.rangeCount || !composer.el.contains(sel.getRangeAt(0).startContainer)) {
           close();
@@ -379,6 +442,11 @@
 
     function onInput(ev) {
       if (ev && ev.isComposing) return; // IME 组合期间不干扰
+      // 用户在正文继续输入：搜索框关键字作废（否则会出现「正文打了 @黄，列表还是搜索框的旧词」）
+      if (searchQuery) {
+        searchQuery = '';
+        if (searchInput) searchInput.value = '';
+      }
       refresh();
     }
 
