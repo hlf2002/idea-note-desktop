@@ -796,14 +796,28 @@ test('toConversationItem: 单聊有备注（link_name）时优先显示备注', 
   assert.strictEqual(item.title, '王晔（朋友）');
 });
 
-test('toConversationItem: 群聊用群名 + 人数', () => {
+test('toConversationItem: 群聊用群名 + 真实成员总数（conversations_index，不是 profile.users）', () => {
+  // 实测场景：射手科技全员组真实 58 人，profile.users 只回 13 条
   const item = toConversationItem({
-    conversation: { conversation_id: 'g1', is_group: 1, name: '猎豹备份大师', avatar: 'https://x/g.png' },
+    conversation: { conversation_id: 'g1', is_group: 1, name: '射手科技全员组', avatar: 'https://x/g.png' },
+    users: Array.from({ length: 13 }, (_, i) => ({ uid: 'u' + i, nickname: '成员' + i }))
+  }, 'g1', OWNER, 58);
+  assert.strictEqual(item.title, '射手科技全员组');
+  assert.strictEqual(item.subtitle, '群聊 · 58 人', '人数必须用 conversations_index.members 的真实条数');
+  assert.strictEqual(item.isGroup, true);
+});
+
+test('toConversationItem: 拿不到真实人数时群聊只显示「群聊」，绝不按 profile.users 报错人数', () => {
+  const item = toConversationItem({
+    conversation: { conversation_id: 'g1', is_group: 1, name: '某群' },
     users: [{ uid: OWNER, nickname: '我' }, { uid: 'u2', nickname: '达达' }]
   }, 'g1', OWNER);
-  assert.strictEqual(item.title, '猎豹备份大师');
-  assert.strictEqual(item.subtitle, '群聊 · 2 人');
-  assert.strictEqual(item.isGroup, true, '群聊 isGroup 必须是布尔 true');
+  assert.strictEqual(item.subtitle, '群聊');
+  const zero = toConversationItem({
+    conversation: { conversation_id: 'g2', is_group: 1, name: '某群2' },
+    users: [{ uid: OWNER, nickname: '我' }]
+  }, 'g2', OWNER, 0);
+  assert.strictEqual(zero.subtitle, '群聊');
 });
 
 test('toConversationItem: 只有自己的助理会话用助理名兜底', () => {
@@ -842,6 +856,17 @@ test('toConversationItem: 既无对方也无助理名/会话名的会话不展�
 test('toConversationItem: 缺 data / 缺会话 id 返回 null', () => {
   assert.strictEqual(toConversationItem(null, 'c1', OWNER), null);
   assert.strictEqual(toConversationItem({}, '', OWNER), null);
+});
+
+test('parseConversationProfiles: 行里的 member_count 透传给群聊人数', () => {
+  const rows = [{
+    conversation_id: 'g1',
+    data: JSON.stringify({ conversation: { conversation_id: 'g1', is_group: 1, name: '全员组' }, users: [] }),
+    ts: '100',
+    member_count: 58
+  }];
+  const list = parseConversationProfiles(rows, OWNER);
+  assert.strictEqual(list[0].subtitle, '群聊 · 58 人');
 });
 
 test('parseConversationProfiles: 按最近消息倒序，无时间的排后，坏 JSON 跳过', () => {

@@ -644,11 +644,18 @@ class QzCli {
         await this.run(['cache', 'sync'], 60000);
       }
       const sql = [
-        'SELECT cp.conversation_id AS conversation_id, cp.data AS data, IFNULL(m.ts, \'\') AS ts',
+        'SELECT cp.conversation_id AS conversation_id, cp.data AS data, IFNULL(m.ts, \'\') AS ts,',
+        // 群成员总数只认 conversations_index.members：conversation profile 的 users 只回部分成员档案
+        // （射手科技全员组真实 58 人，profile.users 只有 13 条），用它算人数会误导用户
+        'IFNULL(ci.member_count, 0) AS member_count',
         'FROM conversation_profiles cp LEFT JOIN (',
         "  SELECT conversation_id, MAX(json_extract(data, '$.timestamp')) AS ts",
         '  FROM messages_cache GROUP BY conversation_id',
-        ') m ON m.conversation_id = cp.conversation_id'
+        ') m ON m.conversation_id = cp.conversation_id',
+        'LEFT JOIN (',
+        '  SELECT conversation_id, json_array_length(members) AS member_count',
+        '  FROM conversations_index',
+        ') ci ON ci.conversation_id = cp.conversation_id'
       ].join(' ');
       const out = execFileSync(SQLITE3_BIN, ['-json', dbFile, sql], {
         encoding: 'utf8',
@@ -1079,9 +1086,11 @@ function sortContactsByLastActive(contacts, lastActiveByUid) {
  * @param {object} prof {conversation:{conversation_id,is_group,name,avatar}, users:[...]}
  * @param {string} fallbackId 档案里缺 id 时用
  * @param {string} ownerUid 自己的 uid（单聊标题取「对方」）
+ * @param {number} [memberCount] 群成员总数（来自 conversations_index.members 的真实条数；
+ *   不传或 <=0 时群聊只显示「群聊」——profile.users 只有部分成员档案，用它算人数会误导用户）
  * @returns {object|null} {conversationId,title,subtitle,isGroup,avatar,members,lastTs}
  */
-function toConversationItem(prof, fallbackId, ownerUid) {
+function toConversationItem(prof, fallbackId, ownerUid, memberCount) {
   if (!prof || typeof prof !== 'object') return null;
   const conv = prof.conversation && typeof prof.conversation === 'object' ? prof.conversation : {};
   const conversationId = String(conv.conversation_id || fallbackId || '');
@@ -1103,7 +1112,8 @@ function toConversationItem(prof, fallbackId, ownerUid) {
   if (isGroup) {
     title = String(conv.name || conv.team_name || '群聊');
     avatar = String(conv.avatar || '');
-    subtitle = users.length > 1 ? '群聊 · ' + users.length + ' 人' : '群聊';
+    const total = Number(memberCount) > 0 ? Number(memberCount) : 0;
+    subtitle = total > 0 ? '群聊 · ' + total + ' 人' : '群聊';
   } else {
     const other = others[0];
     if (other) {
@@ -1184,7 +1194,7 @@ function parseConversationProfiles(rows, ownerUid) {
     } catch (_e) {
       prof = null;
     }
-    const item = toConversationItem(prof, row.conversation_id, ownerUid);
+    const item = toConversationItem(prof, row.conversation_id, ownerUid, row.member_count);
     if (!item) return;
     item.lastTs = row.ts == null ? '' : String(row.ts);
     entries.push({ item, idx });
