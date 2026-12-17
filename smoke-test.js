@@ -51,9 +51,12 @@ function makeMockApi() {
     { id: 1, plain_text: '昨天旧笔记 #灵感', tags: ['灵感'], create_time: now - 86400 - 3600, update_time: now - 86400 - 3600, images: ['img_mock_1', 'img_mock_no_url'], image_url: 'https://res.qzhuli.com/test/note-1.jpg' }
   ];
   let nextId = 100;
+  // 测试用：让「其他设备新增」的笔记时间新于既有条目（默认用固定 now，排序会落在中间）
+  let createTimeOverride = null;
   return {
     get isAuthed() { return !!auth; },
     setAuth(a) { auth = a; },
+    setCreateTime(v) { createTimeOverride = v || null; },
     async startLogin() { return { state: 'st_smoke_1234567890', authorizeUrl: 'about:blank' }; },
     async pollLogin() {
       return {
@@ -93,12 +96,13 @@ function makeMockApi() {
       return item || null;
     },
     async createNote({ content_json, images }) {
+      const t = createTimeOverride || now;
       const item = {
         id: nextId++,
         plain_text: (content_json && (content_json.__plain || contentJsonToText(content_json))) || '新增 #测试',
         tags: ['测试'],
-        create_time: now,
-        update_time: now,
+        create_time: t,
+        update_time: t,
         images: Array.isArray(images) ? images : [],
         image_url: ''
       };
@@ -1191,6 +1195,59 @@ const QR_SAMPLE = [
       expectReadyText, readyBar1, readyBar2, readyBarClosed, readyBarRepeat, readyBarNext
     }));
 
+    // ---- 同步后内容区回到顶部（用户 2026-12-17 报：同步完成但卡片停在旧位置，
+    //      必须切一次 tab 才看得到最新内容；tab 有效是因为它们都会 resetFeedTop）----
+    // 场景必须真实：新笔记来自「其他设备」→ 只写 mock 服务端 store，不写本地缓存。
+    const scrollStep1 = await win.webContents.executeJavaScript(`(async () => {
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const out = {};
+      try {
+        const feed = document.querySelector('.feed');
+        out.createdIds = [];
+        for (let i = 0; i < 8; i++) {
+          const m = await window.ideaNote.sync.create('[smoke-scroll] 填充 ' + i);
+          out.createdIds.push(String(m.id));
+        }
+        document.getElementById('sync-refresh').click();
+        await wait(1600);
+        feed.scrollTop = 600;
+        await wait(300);
+        out.beforeScroll = feed.scrollTop;
+        out.cardsBefore = document.querySelectorAll('.memo-card').length;
+      } catch (e) {
+        out.err = String((e && e.message) || e);
+      }
+      return out;
+    })()`);
+    // 其他设备新增：直接进 mock store（不走 sync.create，因而不会进本地缓存）
+    mockApi.setCreateTime(Math.floor(Date.now() / 1000) + 60);
+    const remoteNewNote = await mockApi.createNote({ content_json: { __plain: '[smoke-scroll] 其他设备新增' }, images: [] });
+    mockApi.setCreateTime(null);
+    const scrollStep2 = await win.webContents.executeJavaScript(`(async () => {
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const out = {};
+      try {
+        const feed = document.querySelector('.feed');
+        document.getElementById('sync-refresh').click();
+        await wait(2200);
+        const first = document.querySelector('.memo-card .memo-content');
+        out.afterScroll = feed.scrollTop;
+        out.firstText = first ? first.textContent : '';
+        out.firstIsRemoteNew = /\\[smoke-scroll\\] 其他设备新增/.test(out.firstText);
+        out.cardsAfter = document.querySelectorAll('.memo-card').length;
+        // 清理：按 id 删掉本次临时笔记（不用内容匹配），再同步回基线 2 条
+        const ids = ${JSON.stringify(scrollStep1.createdIds || [])}.concat([${JSON.stringify(String(remoteNewNote.id))}]);
+        for (const id of ids) { try { await window.ideaNote.sync.remove(id); } catch (e) { /* noop */ } }
+        document.getElementById('sync-refresh').click();
+        await wait(2000);
+        out.cardsClean = document.querySelectorAll('.memo-card').length;
+      } catch (e) {
+        out.err = String((e && e.message) || e);
+      }
+      return out;
+    })()`);
+    console.log('SMOKE_SCROLL_SYNC=' + JSON.stringify({ scrollStep1, scrollStep2 }));
+
     const image = await win.webContents.capturePage();
     fs.writeFileSync(path.join(__dirname, 'screenshot.png'), image.toPNG());
 
@@ -1382,6 +1439,13 @@ const QR_SAMPLE = [
       // 进入编辑自动弹联想下拉的回归闸门（用户 2026-12-13 报：点编辑标签下拉就出来）
       c127: editResult.atShownOnEnter === false,
       c128: editResult.tagBtnFound === true && editResult.tagShownAfterBtn === true && editResult.tagItemsAfterBtn > 0,
+      // 同步带回更新内容后内容区回到顶部（用户 2026-12-17 报：不切 tab 看不到最新卡片）
+      c129: !scrollStep1.err && !scrollStep2.err
+        && scrollStep1.beforeScroll > 0                              // 场景有效：确实停在列表中部
+        && scrollStep2.cardsAfter > scrollStep1.cardsBefore          // 同步确实带回了新笔记
+        && scrollStep2.firstIsRemoteNew === true                      // 新笔记渲染在首位
+        && scrollStep2.afterScroll === 0                              // 同步后已回到顶部
+        && scrollStep2.cardsClean === 2,                              // 临时笔记按 id 清理干净（不影响 c71）
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
     if (failed.length) console.log('SMOKE_FAILED=' + JSON.stringify(failed));

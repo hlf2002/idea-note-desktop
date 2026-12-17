@@ -1480,11 +1480,20 @@
     } catch (e) { /* 缓存失败忽略 */ }
 
     try {
+      // 同步前列表首条：用于判断这次拉取是否带回了更新的笔记
+      const prevTopId = state.memos.length ? String(state.memos[0].id) : '';
       const memos = await window.ideaNote.sync.pull();
       state.memos = memos;
       // 同步后刷新本地图片映射：上传成功的那批图才能显示缩略图
       await refreshMediaIndex();
+      // 首条变了 = 服务端出现了更新的笔记（其他设备新增/编辑置顶）：内容区回到顶部。
+      // 否则用户停在列表中部时同步完成也看不到最新卡片，看起来「同步后没更新」，
+      // 必须切一次 tab（各 tab 都会 resetFeedTop）才看得到最新内容。
+      // 注意顺序：先 renderAll 再回顶。渲染前把 scrollTop 设 0 会被 Chromium 的滚动锚定
+      // 在列表重建时拉回原位（实测 afterScroll 仍等于旧值），必须等新列表落地后再归零。
+      const shouldResetFeedTop = memos.length && String(memos[0].id) !== prevTopId && feedScrollTop() > 0;
       renderAll();
+      if (shouldResetFeedTop) resetFeedTop();
       // 本机没有副本的图（老数据/其他设备上传）：用内部接口的 CDN 地址兜底，补齐后重渲染
       backfillMediaOnce().then((changed) => { if (changed) renderAll(); });
       cancelAuthRetry(); // 同步成功：清除自动重试
@@ -1977,6 +1986,11 @@
   function resetFeedTop() {
     const feed = document.querySelector('.feed');
     if (feed) feed.scrollTop = 0;
+  }
+  /** 内容区当前滚动位置（未挂载时按 0 处理） */
+  function feedScrollTop() {
+    const feed = document.querySelector('.feed');
+    return feed ? feed.scrollTop : 0;
   }
 
   // ---------- 回到顶部浮动按钮显隐 ----------
