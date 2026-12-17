@@ -674,7 +674,7 @@ class QzCli {
 
   /**
    * 把内容转发到指定会话（用户在转发面板里选中的会话）。
-   * 正文与 @ 通知完全一致（makeNotifyText：发送者 + 全文 + 分享页链接），
+   * 正文用转发文案 makeShareText（正文 + 「转发自 XXX 的灵感笔记，查看完整笔记：URL」），
    * 以本人名义发送（--role 1），不走 @ 的「双人双默认助理会话」判定——用户已手选会话。
    * @param {string} conversationId
    * @param {string} text 笔记全文
@@ -684,7 +684,7 @@ class QzCli {
   async shareToConversation(conversationId, text, senderName, pageUrl) {
     const cid = String(conversationId == null ? '' : conversationId).trim();
     if (!cid) return { ok: false, error: '缺少会话ID' };
-    return this.sendMessage(cid, makeNotifyText(senderName, text, pageUrl));
+    return this.sendMessage(cid, makeShareText(senderName, text, pageUrl));
   }
 
   /**
@@ -1274,6 +1274,23 @@ function makeNotifyText(senderName, text, pageUrl) {
   return base + '\n\n查看完整笔记：' + url;
 }
 
+/**
+ * 转发文案（用户 2026-12-17 定稿）：正文 + 「转发自 XXX 的灵感笔记，查看完整笔记：<URL>」。
+ * 与 @ 通知文案的区别：不带「【灵感笔记】XXX 在灵感笔记 @了你：」前缀（转发不是 @ 提及），
+ * 结尾改成「转发自 XXX 的灵感笔记」引出分享页链接；无链接时只留前半句。
+ * @param {string} senderName 转发人昵称
+ * @param {string} text 笔记全文
+ * @param {string} [pageUrl] 分享页 URL
+ */
+function makeShareText(senderName, text, pageUrl) {
+  const from = (senderName && String(senderName).trim()) || '我';
+  const body = String(text == null ? '' : text);
+  const url = pageUrl && String(pageUrl).trim();
+  const tail = '转发自' + from + '的灵感笔记' + (url ? '，查看完整笔记：' + url : '');
+  if (!body.trim()) return tail;
+  return body + '\n\n' + tail;
+}
+
 module.exports = {
   QzCli,
   extractMentions,
@@ -1281,6 +1298,7 @@ module.exports = {
   resolveMentions,
   pickConversation,
   makeNotifyText,
+  makeShareText,
   sortContactsByLastActive,
   attachAgentTitles,
   // 转发到会话：会话项解析 / 搜索过滤（纯函数，单测覆盖）

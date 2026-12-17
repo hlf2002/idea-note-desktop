@@ -521,7 +521,7 @@ function initApp({ authFile, cacheFile, legacyFile, dataDir, apiOverride, qzCliO
     return cli.listRecentConversations({ query: String(query == null ? '' : query) });
   }));
 
-  // 转发：把笔记全文发到用户手选的会话（正文与 @ 通知完全一致，失败不阻塞任何本地数据）
+  // 转发：把笔记全文发到用户手选的会话（文案=正文 + 「转发自 XXX 的灵感笔记，查看完整笔记：URL」）
   ipcMain.handle('mentions:share', (_e, text, ideaId, conversationId) => guard(async () => {
     const sender = (authStore.auth && authStore.auth.nickname) || '';
     const avatar = (authStore.auth && authStore.auth.avatar) || '';

@@ -1173,7 +1173,10 @@ html, body {
 .share-card {
   width: 380px;
   max-width: 92vw;
-  max-height: 80vh;
+  /* 固定高度：列表条目多少/有无都不改卡片尺寸，输入框位置才不会随内容上下跳
+     （窗口太矮时由 max-height 收窄，输入框相对卡片顶部的偏移仍然恒定） */
+  height: 440px;
+  max-height: min(86vh, 520px);
   display: flex;
   flex-direction: column;
   background: #fffdf8;
@@ -1182,7 +1185,7 @@ html, body {
   padding: 16px 16px 12px;
   box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
 }
-.share-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.share-head { flex: 0 0 auto; display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
 .share-title { font-size: 15px; font-weight: 600; color: var(--text); }
 .share-close {
   width: 26px; height: 26px;
@@ -1191,7 +1194,7 @@ html, body {
   cursor: pointer; font-size: 13px;
 }
 .share-close:hover { background: #f6ecdd; color: var(--text); }
-.share-search-wrap { position: relative; }
+.share-search-wrap { flex: 0 0 auto; position: relative; }
 .share-search-icon {
   position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
   font-size: 12px; color: var(--muted); pointer-events: none;
@@ -1208,11 +1211,12 @@ html, body {
   outline: none;
 }
 .share-search:focus { border-color: #c8a179; }
+/* 列表吃掉剩余高度（min-height:0 才能正常内部滚动），不再是 max-height 撑高卡片 */
 .share-list {
+  flex: 1 1 auto;
+  min-height: 0;
   margin-top: 8px;
   overflow-y: auto;
-  max-height: 320px;
-  min-height: 60px;
 }
 .share-item {
   display: flex;
@@ -1227,7 +1231,9 @@ html, body {
   cursor: pointer;
 }
 .share-item:hover { background: #f6ecdd; }
+/* 头像只显示一种内容：有图只显示图，无图/加载失败只显示首字，绝不叠在一起 */
 .share-avatar {
+  position: relative;
   flex: 0 0 auto;
   width: 32px; height: 32px;
   border-radius: 50%;
@@ -1237,7 +1243,15 @@ html, body {
   font-size: 13px;
   display: flex; align-items: center; justify-content: center;
 }
-.share-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.share-avatar-text { line-height: 1; }
+.share-avatar.has-img .share-avatar-text { display: none; }
+.share-avatar img {
+  position: absolute;
+  inset: 0;
+  width: 100%; height: 100%;
+  object-fit: cover;
+  display: block;
+}
 .share-item-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
 .share-item-title {
   font-size: 13.5px; color: var(--text);
@@ -1247,4 +1261,4 @@ html, body {
   font-size: 11.5px; color: var(--muted);
   white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
 }
-.share-status { min-height: 16px; margin-top: 8px; font-size: 12px; color: var(--muted); text-align: center; }
+.share-status { flex: 0 0 auto; min-height: 16px; margin-top: 8px; font-size: 12px; color: var(--muted); text-align: center; }

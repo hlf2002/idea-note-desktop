@@ -19,6 +19,8 @@ const { registerWindowControls } = require('./window-controls');
 // mock API 要把 content_json 还原成 plain_text：不还原的话所有 mock 笔记内容都是固定兜底文案，
 // 编辑类场景（如「正文已有 @某人 再重选」）根本构造不出来
 const { contentJsonToText } = require('./qz/content');
+// 转发文案：断言渲染层→IPC→cli 的参数链拼出的正文符合定稿文案（cli 内部就是调它）
+const { makeShareText } = require('./qz/cli');
 
 const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'idea-note-smoke-'));
 app.setPath('userData', tmpDir); // 独立数据目录，不污染真实数据
@@ -222,7 +224,8 @@ function makeMockCli() {
         title: i === 0 ? '测试联系人' : (i === 1 ? '项目讨论群' : '会话' + i),
         subtitle: i === 1 ? '群聊 · 3 人' : '单聊',
         isGroup: i === 1,
-        avatar: '',
+        // 第一条给个 1x1 GIF（CSP 允许 data:），验证「有头像时不叠首字」
+        avatar: i === 0 ? 'data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7' : '',
         members: i === 0 ? ['测试联系人'] : [],
         lastTs: String(1000 - i)
       }));
@@ -1294,6 +1297,19 @@ const QR_SAMPLE = [
         out.modalShown = !modal.classList.contains('hidden');
         out.items = modal.querySelectorAll('.share-item').length;
         out.firstTitle = modal.querySelector('.share-item-title') ? modal.querySelector('.share-item-title').textContent : '';
+        // 输入框位置：列表 10 条时（下面还会在 1 条 / 0 条时各测一次，必须完全一致）
+        const searchBox = () => document.getElementById('share-search').getBoundingClientRect();
+        out.searchTopFull = searchBox().top;
+        out.cardHeightFull = Math.round(document.querySelector('.share-card').getBoundingClientRect().height);
+        // 头像：有图只显示图（首字隐藏），无图的只显示首字
+        out.avatars = Array.from(modal.querySelectorAll('.share-avatar')).map((a) => {
+          const t = a.querySelector('.share-avatar-text');
+          return {
+            hasImg: a.classList.contains('has-img'),
+            imgCount: a.querySelectorAll('img').length,
+            textVisible: !!t && getComputedStyle(t).display !== 'none'
+          };
+        });
         // 搜索：输入关键字 → 220ms 防抖后后端过滤
         const input = document.getElementById('share-search');
         input.value = '项目';
@@ -1301,6 +1317,7 @@ const QR_SAMPLE = [
         await wait(700);
         out.filteredItems = modal.querySelectorAll('.share-item').length;
         out.filteredTitle = modal.querySelector('.share-item-title') ? modal.querySelector('.share-item-title').textContent : '';
+        out.searchTopFiltered = searchBox().top;
         // 点第一项 → 转发
         const first = modal.querySelector('.share-item');
         out.clickedCid = first ? first.dataset.cid : '';
@@ -1322,6 +1339,8 @@ const QR_SAMPLE = [
         await wait(800);
         out.emptyItems = modal.querySelectorAll('.share-item').length;
         out.emptyText = document.getElementById('share-status').textContent;
+        out.searchTopEmpty = document.getElementById('share-search').getBoundingClientRect().top;
+        out.cardHeightEmpty = Math.round(document.querySelector('.share-card').getBoundingClientRect().height);
         document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
         await wait(200);
         out.closedByEsc = modal.classList.contains('hidden');
@@ -1538,15 +1557,34 @@ const QR_SAMPLE = [
         && shareStep.items === 10                                    // mock 有 14 条，默认只展示最近 10 条
         && shareStep.firstTitle === '测试联系人',
       c132: shareStep.filteredItems === 1 && shareStep.filteredTitle === '项目讨论群',
-      c133: cliState.shareCalls.length === 1
-        && cliState.shareCalls[0].conversationId === shareStep.clickedCid    // 发到用户点选的那个会话
-        && /smoke_abc123/.test(String(cliState.shareCalls[0].pageUrl || ''))  // 与 @ 通知一致：带分享页链接
-        && String(cliState.shareCalls[0].text || '').trim().length > 0,
+      c133: (() => {
+        if (cliState.shareCalls.length !== 1) return false;
+        const call = cliState.shareCalls[0];
+        // 发到用户点选的那个会话 + 带分享页链接 + 正文非空
+        if (call.conversationId !== shareStep.clickedCid) return false;
+        if (!/smoke_abc123/.test(String(call.pageUrl || ''))) return false;
+        if (!String(call.text || '').trim()) return false;
+        // 定稿文案：正文 + 「转发自XXX的灵感笔记，查看完整笔记：URL」；不要「【灵感笔记】…@了你：」
+        const body = makeShareText(call.senderName, call.text, call.pageUrl);
+        if (/@了你|【灵感笔记】/.test(body)) return false;
+        return /转发自.+的灵感笔记，查看完整笔记：https:\/\/ideanote\.7373\.com\.cn\/notes\/smoke_abc123$/.test(body);
+      })(),
       c134: shareStep.modalClosedAfterShare === true
         && shareStep.toastVisible === true
         && /已转发到/.test(String(shareStep.toastText || '')),
       c135: shareStep.emptyItems === 0 && /没有匹配的会话/.test(String(shareStep.emptyText || '')),
       c136: shareStep.closedByEsc === true && !shareStep.err,
+      // 输入框位置稳定：列表 10 条 / 1 条 / 0 条（含无命中空态）时位置必须一致，不能上下串
+      c137: Number.isFinite(shareStep.searchTopFull)
+        && Math.abs(shareStep.searchTopFull - shareStep.searchTopFiltered) < 1
+        && Math.abs(shareStep.searchTopFull - shareStep.searchTopEmpty) < 1
+        && shareStep.cardHeightFull === shareStep.cardHeightEmpty,
+      // 头像不融合：有图只显示图（首字隐藏），无图只显示首字（不挂 img）
+      c138: Array.isArray(shareStep.avatars) && shareStep.avatars.length === 10
+        && shareStep.avatars[0].hasImg === true
+        && shareStep.avatars[0].imgCount === 1
+        && shareStep.avatars[0].textVisible === false
+        && shareStep.avatars.slice(1).every((a) => a.imgCount === 0 && a.textVisible === true),
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
     if (failed.length) console.log('SMOKE_FAILED=' + JSON.stringify(failed));

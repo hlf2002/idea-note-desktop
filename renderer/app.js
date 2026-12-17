@@ -2268,7 +2268,7 @@
 
   // ---------- 转发到 Q助理会话（卡片「…」→ 转发） ----------
   // 会话列表由主进程读 qz CLI 缓存给出（默认最近 10 条，可按会话名/成员昵称搜索）；
-  // 发送走 mentions.share：正文与 @ 通知完全一致（发送者 + 全文 + 分享页链接），以本人名义发出。
+  // 发送走 mentions.share：正文 + 「转发自 XXX 的灵感笔记，查看完整笔记：URL」，以本人名义发出。
   const shareState = { memoId: '', seq: 0, timer: null, busy: false, items: [] };
 
   function shareItemEl(c) {
@@ -2278,15 +2278,24 @@
     btn.dataset.cid = c.conversationId;
     const av = document.createElement('span');
     av.className = 'share-avatar';
-    const initial = String(c.title || '会').slice(0, 1);
-    av.textContent = initial;
+    // 头像只显示一种内容：先放首字兜底，图片 onload 后才切到图片（has-img 隐藏首字），
+    // 失败则移除 img 继续显示首字 —— 绝不出现首字与头像叠在一起的「融合」效果。
+    const avatarText = document.createElement('span');
+    avatarText.className = 'share-avatar-text';
+    avatarText.textContent = String(c.title || '会').slice(0, 1);
+    av.appendChild(avatarText);
     if (c.avatar) {
       const img = document.createElement('img');
       img.alt = '';
       img.src = c.avatar;
-      // 头像加载失败回退到首字，绝不显示破图
-      img.addEventListener('error', () => { if (img.parentNode) img.remove(); });
+      img.addEventListener('load', () => av.classList.add('has-img'));
+      img.addEventListener('error', () => {
+        if (img.parentNode) img.remove();
+        av.classList.remove('has-img');
+      });
       av.appendChild(img);
+      // 命中文缓（complete）时 load 不一定再触发，直接给状态
+      if (img.complete && img.naturalWidth > 0) av.classList.add('has-img');
     }
     const main = document.createElement('span');
     main.className = 'share-item-main';

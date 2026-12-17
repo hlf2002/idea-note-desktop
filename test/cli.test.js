@@ -15,6 +15,7 @@ const {
   resolveMentions,
   pickConversation,
   makeNotifyText,
+  makeShareText,
   sortContactsByLastActive,
   attachAgentTitles,
   toConversationItem,
@@ -893,14 +894,34 @@ test('normalizeSearchConversations: --name 数组 / --uid 对象两种形状都�
   assert.deepStrictEqual(normalizeSearchConversations(null), []);
 });
 
-test('shareToConversation: 正文与 @ 通知完全一致（含分享页链接），走 message send --role 1', async () => {
+test('shareToConversation: 转发文案 = 正文 + 「转发自XXX的灵感笔记，查看完整笔记：URL」', async () => {
   const cli = new QzCli({ binPath: '/fake/qz' });
   const calls = [];
   cli.sendMessage = async (cid, body) => { calls.push({ cid, body }); return { ok: true, error: null }; };
   const r = await cli.shareToConversation(' c1 ', '今天想到一个点子', '疯狐狸', 'https://ideanote.7373.com.cn/notes/x');
   assert.strictEqual(r.ok, true);
   assert.strictEqual(calls[0].cid, 'c1', '会话 id 必须去掉首尾空格');
-  assert.strictEqual(calls[0].body, makeNotifyText('疯狐狸', '今天想到一个点子', 'https://ideanote.7373.com.cn/notes/x'));
+  assert.strictEqual(calls[0].body, makeShareText('疯狐狸', '今天想到一个点子', 'https://ideanote.7373.com.cn/notes/x'));
+  // 用户 2026-12-17 明确要求：转发不要「【灵感笔记】XXX 在灵感笔记 @了你：」这句
+  assert.ok(!/@了你/.test(calls[0].body), '转发文案不能带 @了你 前缀');
+  assert.ok(!/【灵感笔记】/.test(calls[0].body), '转发文案不能带【灵感笔记】前缀');
+  assert.ok(/转发自疯狐狸的灵感笔记，查看完整笔记：https:\/\/ideanote\.7373\.com\.cn\/notes\/x$/.test(calls[0].body));
+});
+
+test('makeShareText: 无链接时只保留「转发自XXX的灵感笔记」，不出现空的链接段', () => {
+  assert.strictEqual(makeShareText('疯狐狸', '正文', ''), '正文\n\n转发自疯狐狸的灵感笔记');
+  assert.strictEqual(makeShareText('疯狐狸', '正文', '   '), '正文\n\n转发自疯狐狸的灵感笔记');
+});
+
+test('makeShareText: 无昵称时用「我」，空正文不产生前导空行', () => {
+  assert.strictEqual(makeShareText('', '正文', 'u'), '正文\n\n转发自我的灵感笔记，查看完整笔记：u');
+  assert.strictEqual(makeShareText('疯狐狸', '', 'u'), '转发自疯狐狸的灵感笔记，查看完整笔记：u');
+  assert.strictEqual(makeShareText(null, null, ''), '转发自我的灵感笔记');
+});
+
+test('makeShareText 与 makeNotifyText 是两套文案：@ 通知仍带前缀', () => {
+  assert.strictEqual(makeNotifyText('疯狐狸', '正文', 'u'), '【灵感笔记】疯狐狸 在灵感笔记 @了你：\n\n正文\n\n查看完整笔记：u');
+  assert.notStrictEqual(makeShareText('疯狐狸', '正文', 'u'), makeNotifyText('疯狐狸', '正文', 'u'));
 });
 
 test('shareToConversation: 缺会话 id 不发请求', async () => {
