@@ -246,6 +246,25 @@
     </div>
   </div>
 
+  <!-- 转发到 Q助理会话：卡片右上角「…」→ 转发 → 选会话（默认最近 10 条，支持搜索） -->
+  <div id="share-modal" class="share-modal hidden">
+    <div class="share-card">
+      <div class="share-head">
+        <h2 class="share-title">转发到 Q助理会话</h2>
+        <button id="share-close" class="share-close" type="button" title="关闭">
+          <i class="fa-solid fa-xmark"></i>
+        </button>
+      </div>
+      <div class="share-search-wrap">
+        <i class="fa-solid fa-magnifying-glass share-search-icon"></i>
+        <input id="share-search" class="share-search" type="text" placeholder="搜索会话或联系人"
+               autocomplete="off" spellcheck="false" />
+      </div>
+      <div id="share-list" class="share-list"></div>
+      <div id="share-status" class="share-status"></div>
+    </div>
+  </div>
+
   <!-- 无边框窗口（Windows/Linux）：八向边缘拖拽缩放热区。
        系统只给无边框窗口内侧 5px 的缩放命中区（太窄，实际抓不到），这里用 8px 热区补足，
        主进程按起始光标与窗口 bounds 计算新 bounds（renderer 不参与尺寸换算）。 -->

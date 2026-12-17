@@ -478,30 +478,61 @@ function initApp({ authFile, cacheFile, legacyFile, dataDir, apiOverride, qzCliO
     return { ok: true, path: widgetFile };
   });
 
-  // ---------- @ 提及通知（本机 qz CLI；不可用/失败不阻塞发布） ----------
+  // ---------- @ 提及通知 / 转发到会话（本机 qz CLI；不可用/失败不阻塞发布） ----------
+  /**
+   * qz CLI 不可用时的统一话术：reason 供渲染层判断要不要直接拉起扫码登录，
+   * error 是给用户看的文案（绝不出现命令行/原始报错）。
+   */
+  function qzUnavailable(av) {
+    const reason = String((av && av.reason) || '');
+    let error = 'qz CLI 不可用';
+    if (reason === 'AUTH_FAILED' || /auth login|未登录|sessionExpired/i.test(String((av && av.message) || ''))) {
+      error = 'Q助理未登录';
+    } else if (reason === 'cli_not_found' || reason === 'CLI_NOT_FOUND') {
+      error = '未找到 qz CLI';
+    } else if (reason === 'CLI_UNAVAILABLE') {
+      error = 'qz CLI 启动失败，请稍后重试';
+    } else if (reason === 'CLI_TIMEOUT') {
+      error = 'qz CLI 响应超时';
+    }
+    return { ok: false, reason, error };
+  }
+
   // 联系人列表：@ 联想下拉的数据源（qz friend list）
   ipcMain.handle('mentions:contacts', () => guard(async () => {
     const av = await cli.isAvailable();
     if (!av.ok) {
       // 把失败原因写进主进程日志：用户只看到「暂无联系人」时，靠这行定位是没装/没登录/超时
       console.warn('[mentions] qz CLI 不可用: ' + (av.reason || '') + (av.message ? ' / ' + av.message : ''));
-      // reason 供渲染层判断要不要直接拉起扫码登录；error 是给用户看的话术（绝不出现命令行）
-      const reason = String(av.reason || '');
-      let error = 'qz CLI 不可用';
-      if (reason === 'AUTH_FAILED' || /auth login|未登录|sessionExpired/i.test(String(av.message || ''))) {
-        error = 'Q助理未登录';
-      } else if (reason === 'cli_not_found' || reason === 'CLI_NOT_FOUND') {
-        error = '未找到 qz CLI';
-      } else if (reason === 'CLI_UNAVAILABLE') {
-        error = 'qz CLI 启动失败，请稍后重试';
-      } else if (reason === 'CLI_TIMEOUT') {
-        error = 'qz CLI 响应超时';
-      }
-      return { ok: false, reason, error };
+      return qzUnavailable(av);
     }
     const contacts = await cli.listContacts();
     if (!contacts.length) console.warn('[mentions] qz CLI 可用但联系人列表为空（检查 qz 登录态/网络）');
     return { ok: true, contacts };
+  }));
+
+  // 转发面板：可选会话列表（默认最近 10 条，query 非空时按会话名/成员昵称搜索）
+  ipcMain.handle('mentions:conversations', (_e, query) => guard(async () => {
+    const av = await cli.isAvailable();
+    if (!av.ok) {
+      console.warn('[share] qz CLI 不可用: ' + (av.reason || '') + (av.message ? ' / ' + av.message : ''));
+      return qzUnavailable(av);
+    }
+    return cli.listRecentConversations({ query: String(query == null ? '' : query) });
+  }));
+
+  // 转发：把笔记全文发到用户手选的会话（正文与 @ 通知完全一致，失败不阻塞任何本地数据）
+  ipcMain.handle('mentions:share', (_e, text, ideaId, conversationId) => guard(async () => {
+    const sender = (authStore.auth && authStore.auth.nickname) || '';
+    const avatar = (authStore.auth && authStore.auth.avatar) || '';
+    let pageUrl = '';
+    try {
+      const pub = notesPageOverride || publishNotePage;
+      pageUrl = await pub({ text, author: sender, avatar, ideaId: String(ideaId || '') }) || '';
+    } catch (err) {
+      console.warn('[share] 生成分享页失败，本次转发不带链接: ' + ((err && err.message) || err));
+    }
+    return cli.shareToConversation(conversationId, text, sender, pageUrl);
   }));
   // 发布后通知 @ 的联系人：解析正文 @昵称 → 匹配联系人 → 逐人发私信
   // 通知内容附上网站分享页链接（先生成分享页；失败则降级为不带链接的普通通知）

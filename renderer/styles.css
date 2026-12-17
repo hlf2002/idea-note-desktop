@@ -1156,3 +1156,95 @@ html, body {
 .qz-login-btn:hover { background: #efdfc4; }
 .qz-login-btn.ghost { background: transparent; color: var(--muted); }
 .qz-login-btn.ghost:hover { background: #f6ecdd; }
+
+/* ===== 转发到 Q助理会话（卡片「…」→ 转发） =====
+   z-index 必须高于 .win-controls(1200) 与 #win-resize-grips(1300)，
+   否则浮层上的点击会被自绘窗口按钮/缩放热区吃掉（与大图 lightbox 同一条约束） */
+.share-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 1600;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(45, 32, 22, 0.42);
+  -webkit-app-region: no-drag;
+}
+.share-card {
+  width: 380px;
+  max-width: 92vw;
+  max-height: 80vh;
+  display: flex;
+  flex-direction: column;
+  background: #fffdf8;
+  border: 1px solid var(--card-border);
+  border-radius: 16px;
+  padding: 16px 16px 12px;
+  box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+}
+.share-head { display: flex; align-items: center; justify-content: space-between; margin-bottom: 10px; }
+.share-title { font-size: 15px; font-weight: 600; color: var(--text); }
+.share-close {
+  width: 26px; height: 26px;
+  border: none; border-radius: 8px;
+  background: transparent; color: var(--muted);
+  cursor: pointer; font-size: 13px;
+}
+.share-close:hover { background: #f6ecdd; color: var(--text); }
+.share-search-wrap { position: relative; }
+.share-search-icon {
+  position: absolute; left: 10px; top: 50%; transform: translateY(-50%);
+  font-size: 12px; color: var(--muted); pointer-events: none;
+}
+.share-search {
+  width: 100%;
+  height: 34px;
+  padding: 0 10px 0 30px;
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  background: #fff;
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+.share-search:focus { border-color: #c8a179; }
+.share-list {
+  margin-top: 8px;
+  overflow-y: auto;
+  max-height: 320px;
+  min-height: 60px;
+}
+.share-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: none;
+  border-radius: 10px;
+  background: transparent;
+  text-align: left;
+  cursor: pointer;
+}
+.share-item:hover { background: #f6ecdd; }
+.share-avatar {
+  flex: 0 0 auto;
+  width: 32px; height: 32px;
+  border-radius: 50%;
+  overflow: hidden;
+  background: #efe3c9;
+  color: #8a6b4f;
+  font-size: 13px;
+  display: flex; align-items: center; justify-content: center;
+}
+.share-avatar img { width: 100%; height: 100%; object-fit: cover; display: block; }
+.share-item-main { flex: 1 1 auto; min-width: 0; display: flex; flex-direction: column; gap: 2px; }
+.share-item-title {
+  font-size: 13.5px; color: var(--text);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.share-item-sub {
+  font-size: 11.5px; color: var(--muted);
+  white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+}
+.share-status { min-height: 16px; margin-top: 8px; font-size: 12px; color: var(--muted); text-align: center; }

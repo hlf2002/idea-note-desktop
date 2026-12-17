@@ -44,6 +44,15 @@ const EXTRA_PATH = ['/opt/homebrew/bin', '/usr/local/bin'];
 const SQLITE3_BIN = '/usr/bin/sqlite3';
 /** 缓存同步新鲜度：12 小时内同步过就不再 cache sync（避免每次 @ 都等几秒） */
 const SYNC_FRESH_MS = 12 * 3600 * 1000;
+/** 转发面板：默认展示最近多少个会话（用户要求 10 条）/ 单次最多返回多少条 */
+const SHARE_CONV_LIMIT = 10;
+const SHARE_CONV_MAX = 30;
+/** 会话候选池内存缓存：面板内搜索时不必反复读 90MB 的缓存库 */
+const CONV_POOL_TTL_MS = 60 * 1000;
+/** 没有 sqlite3 的平台（Windows）：`conversation list` 取多少个会话当候选池 */
+const CONV_CLI_POOL = 30;
+/** 候选池为空时补名字的并发度（每次 profile 都是一次 CLI spawn） */
+const CONV_PROFILE_CONCURRENCY = 6;
 /**
  * 扫码登录「多久没出二维码就判该候选不可用」。
  * Windows 下捆绑版要走 ELECTRON_RUN_AS_NODE 冷启动 Electron + 读 asar 里的 CLI，
@@ -297,6 +306,8 @@ class QzCli {
   resetAuthCache() {
     this._ownerUidCache = null;
     this._defaultAgent = null;
+    // 转发面板的会话候选池也按账号缓存，换账号后必须重读
+    this._convPool = null;
     // 登录成功说明候选本身能用：把此前因冷启动/超时误标的坏候选一并恢复
     if (this._badBins) this._badBins.clear();
     return this;
@@ -483,6 +494,197 @@ class QzCli {
     const lastActiveByUid = await this._lastActiveByUid();
     if (lastActiveByUid) return sortContactsByLastActive(contacts, lastActiveByUid);
     return contacts;
+  }
+
+  /**
+   * 「最近会话」列表（转发卡片内容时选择目标会话）。
+   *
+   * 数据源双路：
+   *  1) 本机有 sqlite3（macOS/Linux）→ 直读 qz CLI 缓存库 cache-<ownerUid>.db 的
+   *     conversation_profiles（会话档案：群名/成员昵称/助理名）与 messages_cache（最近消息时间），
+   *     全量会话按最近沟通倒序，最快也最全；
+   *  2) Windows 没有 sqlite3 → `qz conversation list` 拿最近会话 ID + 并发 profile 补名字。
+   * query 非空时先按「会话名 / 群名 / 成员昵称」过滤；本地没有命中再按联系人昵称、
+   * 会话名反查（`conversation search`），保证「搜得到人」。
+   *
+   * @param {{query?:string, limit?:number}} [opts]
+   * @returns {Promise<{ok:boolean, conversations:Array<{conversationId,title,subtitle,isGroup,avatar,members,lastTs}>, error?:string}>}
+   */
+  async listRecentConversations(opts) {
+    const o = opts || {};
+    const query = String(o.query == null ? '' : o.query).trim();
+    const limit = Math.min(Math.max(Number(o.limit) || SHARE_CONV_LIMIT, 1), SHARE_CONV_MAX);
+    try {
+      const pool = await this._conversationPool();
+      let list = filterConversations(pool, query, limit);
+      // 候选池里没有命中（Windows 只有最近 30 条；mac 也可能没同步到新会话）→ CLI 反查
+      if (query && !list.length) {
+        const extra = await this._searchConversationsByCli(query, limit);
+        list = filterConversations(extra, query, limit);
+      }
+      return { ok: true, conversations: list };
+    } catch (err) {
+      this._log('读取会话列表失败: ' + ((err && err.message) || err));
+      return { ok: false, conversations: [], error: '读取会话列表失败' };
+    }
+  }
+
+  /**
+   * 会话候选池（按最近沟通倒序，进程内缓存 60 秒）。
+   * 优先直读本地 SQLite（快且全）；读不到（无 sqlite3 / 无缓存库 / 未登录）再退回 CLI。
+   * @returns {Promise<Array>}
+   */
+  async _conversationPool() {
+    const nowMs = Date.now();
+    if (this._convPool && nowMs - this._convPool.ts < CONV_POOL_TTL_MS) return this._convPool.list;
+    const ownerUid = await this._ownerUid();
+    if (!ownerUid) return [];
+    const fromDb = await this._conversationsFromDb(ownerUid, nowMs);
+    const list = fromDb && fromDb.length ? fromDb : await this._conversationsFromCli();
+    this._convPool = { ts: Date.now(), list };
+    return list;
+  }
+
+  /**
+   * 直读 qz CLI 缓存库（cache-<ownerUid>.db）拿全部会话档案 + 最近消息时间。
+   * 用 sqlite3 的 -json 输出（3.33+），避免用 '|' 拼列时正文里的竖线把行撕断；
+   * 老版本 sqlite3 不支持 -json → 抛错返回 null，调用方降级为 CLI 方案。
+   * @returns {Promise<Array|null>}
+   */
+  async _conversationsFromDb(ownerUid, nowMs) {
+    try {
+      const dbFile = path.join(this.cwd, '.qzhuli-cli', 'cache-' + ownerUid + '.db');
+      if (!fs.existsSync(dbFile) || !fs.existsSync(SQLITE3_BIN)) return null;
+      // 缓存过期就增量同步一次（与联系人排序同一条规则：12 小时新鲜度）
+      const mtimeMs = fs.statSync(dbFile).mtimeMs;
+      if (nowMs - mtimeMs > SYNC_FRESH_MS) {
+        await this.run(['cache', 'sync'], 60000);
+      }
+      const sql = [
+        'SELECT cp.conversation_id AS conversation_id, cp.data AS data, IFNULL(m.ts, \'\') AS ts',
+        'FROM conversation_profiles cp LEFT JOIN (',
+        "  SELECT conversation_id, MAX(json_extract(data, '$.timestamp')) AS ts",
+        '  FROM messages_cache GROUP BY conversation_id',
+        ') m ON m.conversation_id = cp.conversation_id'
+      ].join(' ');
+      const out = execFileSync(SQLITE3_BIN, ['-json', dbFile, sql], {
+        encoding: 'utf8',
+        timeout: 15000,
+        maxBuffer: 64 * 1024 * 1024
+      });
+      const rows = JSON.parse(out || '[]');
+      return parseConversationProfiles(rows, ownerUid);
+    } catch (err) {
+      this._log('读取会话缓存失败，改用 CLI 查询会话: ' + ((err && err.message) || err));
+      return null;
+    }
+  }
+
+  /**
+   * Windows（无 sqlite3）的会话候选池：`conversation list` 拿最近会话 ID，
+   * 再并发 `conversation profile <id>` 补显示名（单聊对方昵称 / 群名 / 助理名）。
+   * 顺序保持 conversation list 的返回顺序（服务端按最近活跃给出）。
+   * @returns {Promise<Array>}
+   */
+  async _conversationsFromCli() {
+    const r = await this.run(['conversation', 'list', '--limit', String(CONV_CLI_POOL)]);
+    const raw = r && r.status === 'success' && r.data && Array.isArray(r.data.conversations) ? r.data.conversations : [];
+    if (!raw.length) return [];
+    const ownerUid = await this._ownerUid();
+    const slots = new Array(raw.length).fill(null);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < raw.length) {
+        const i = cursor++;
+        const c = raw[i];
+        const id = String((c && c.id) || '');
+        if (!id) continue;
+        const p = await this.run(['conversation', 'profile', id]);
+        const prof = p && p.status === 'success' ? p.data : null;
+        const item = toConversationItem(prof, id, ownerUid);
+        slots[i] = item || {
+          conversationId: id,
+          title: String((c && c.name) || '会话'),
+          subtitle: '',
+          isGroup: 0,
+          avatar: '',
+          members: [],
+          lastTs: ''
+        };
+      }
+    };
+    await Promise.all(new Array(Math.min(CONV_PROFILE_CONCURRENCY, raw.length)).fill(0).map(worker));
+    return slots.filter(Boolean);
+  }
+
+  /**
+   * 候选池没命中时按关键字反查会话（搜索兜底）：
+   *  ① 联系人昵称/备注匹配 → `conversation search <uid> --uid`；
+   *  ② 会话名匹配 → `conversation search <name> --name`（群聊/系统会话）。
+   * 单条查询失败不影响整体（返回已拿到的部分）。
+   * @param {string} query
+   * @param {number} limit
+   * @returns {Promise<Array>}
+   */
+  async _searchConversationsByCli(query, limit) {
+    const out = [];
+    const seen = new Set();
+    const push = (item) => {
+      if (!item || !item.conversationId || seen.has(item.conversationId)) return;
+      seen.add(item.conversationId);
+      out.push(item);
+    };
+    try {
+      const contacts = await this.listContacts();
+      const q = String(query).toLowerCase();
+      const matched = contacts
+        .filter((c) => String(c.nickname || '').toLowerCase().includes(q) || String(c.remark || '').toLowerCase().includes(q))
+        .slice(0, limit);
+      for (const c of matched) {
+        const convs = await this.findConversation(c.uid);
+        const target = convs.find((x) => !x.isGroup) || convs[0];
+        if (!target) continue;
+        push({
+          conversationId: String(target.conversationId),
+          title: c.remark || c.nickname || 'Q助理用户',
+          subtitle: '单聊',
+          isGroup: 0,
+          avatar: c.avatar || '',
+          members: [c.nickname].filter(Boolean),
+          lastTs: ''
+        });
+      }
+    } catch (err) {
+      this._log('按联系人搜索会话失败: ' + ((err && err.message) || err));
+    }
+    if (out.length >= limit) return out.slice(0, limit);
+    try {
+      const r = await this.run(['conversation', 'search', String(query), '--name']);
+      const convs = normalizeSearchConversations(r && r.status === 'success' ? r.data : null);
+      for (const c of convs.slice(0, limit)) {
+        if (!c || !c.conversationId) continue;
+        const item = toConversationItem(c, c.conversationId, ownerUid);
+        if (item) push(item);
+      }
+    } catch (err) {
+      this._log('按会话名搜索失败: ' + ((err && err.message) || err));
+    }
+    return out.slice(0, limit);
+  }
+
+  /**
+   * 把内容转发到指定会话（用户在转发面板里选中的会话）。
+   * 正文与 @ 通知完全一致（makeNotifyText：发送者 + 全文 + 分享页链接），
+   * 以本人名义发送（--role 1），不走 @ 的「双人双默认助理会话」判定——用户已手选会话。
+   * @param {string} conversationId
+   * @param {string} text 笔记全文
+   * @param {string} senderName 发送者昵称
+   * @param {string} [pageUrl] 笔记分享页 URL（有则附在末尾，与 @ 通知一致）
+   */
+  async shareToConversation(conversationId, text, senderName, pageUrl) {
+    const cid = String(conversationId == null ? '' : conversationId).trim();
+    if (!cid) return { ok: false, error: '缺少会话ID' };
+    return this.sendMessage(cid, makeNotifyText(senderName, text, pageUrl));
   }
 
   /**
@@ -787,6 +989,164 @@ function sortContactsByLastActive(contacts, lastActiveByUid) {
 }
 
 /**
+ * 会话档案（conversation_profiles.data / conversation search 的 user.conversations[]）
+ * → 转发面板展示项。
+ * 显示名规则：群聊用群名、单聊用对方昵称（备注优先 link_name），副标题给「和谁/谁的助理」；
+ * 只有自己的系统会话（如与助理的私聊）用会话名或助理名兜底。
+ * @param {object} prof {conversation:{conversation_id,is_group,name,avatar}, users:[...]}
+ * @param {string} fallbackId 档案里缺 id 时用
+ * @param {string} ownerUid 自己的 uid（单聊标题取「对方」）
+ * @returns {object|null} {conversationId,title,subtitle,isGroup,avatar,members,lastTs}
+ */
+function toConversationItem(prof, fallbackId, ownerUid) {
+  if (!prof || typeof prof !== 'object') return null;
+  const conv = prof.conversation && typeof prof.conversation === 'object' ? prof.conversation : {};
+  const conversationId = String(conv.conversation_id || fallbackId || '');
+  if (!conversationId) return null;
+  const isGroup = Number(conv.is_group) === 1;
+  const users = Array.isArray(prof.users) ? prof.users.filter((u) => u && (u.uid || u.nickname)) : [];
+  const others = users.filter((u) => !ownerUid || String(u.uid) !== String(ownerUid));
+  const members = users
+    .map((u) => String(u.link_name || u.nickname || ''))
+    .filter(Boolean);
+  let title = '';
+  let avatar = '';
+  let subtitle = '';
+  if (isGroup) {
+    title = String(conv.name || conv.team_name || '群聊');
+    avatar = String(conv.avatar || '');
+    subtitle = users.length > 1 ? '群聊 · ' + users.length + ' 人' : '群聊';
+  } else {
+    const other = others[0];
+    if (other) {
+      title = String(other.link_name || other.nickname || 'Q助理用户');
+      avatar = String(other.avatar || '');
+      const agentTitle = other.agent && other.agent.title ? String(other.agent.title) : '';
+      subtitle = agentTitle ? '和 ' + agentTitle + ' 的会话' : '单聊';
+    } else {
+      // 只有自己的会话：Q助理电脑机器人用助理名 + 电脑名；自家助理私聊用助理名兜底
+      const mine = users[0] || {};
+      const agent = mine.agent && typeof mine.agent === 'object' ? mine.agent : null;
+      const agentTitle = agent && agent.title ? String(agent.title) : '';
+      const assistantName = conv.assistant_name ? String(conv.assistant_name) : '';
+      const computerName = conv.computer_name ? String(conv.computer_name) : '';
+      if (assistantName) {
+        title = assistantName;
+        avatar = String(conv.assistant_avatar || (agent && agent.avatar) || '');
+        subtitle = computerName ? 'Q助理电脑机器人 · ' + computerName : 'Q助理电脑机器人';
+      } else if (agentTitle) {
+        title = agentTitle;
+        avatar = String((agent && agent.avatar) || conv.avatar || '');
+        subtitle = '我的助理会话';
+      } else {
+        // 既没有对方、也没有助理名/会话名：无法识别转发目标，不展示（否则列表里全是「我的会话」）
+        const named = String(conv.name || '').trim();
+        if (!named) return null;
+        title = named;
+        avatar = String(conv.avatar || '');
+        subtitle = '我的会话';
+      }
+    }
+  }
+  return { conversationId, title, subtitle, isGroup, avatar, members, lastTs: '' };
+}
+
+/**
+ * 解析缓存库查询结果（sqlite3 -json 的 [{conversation_id,data,ts}]）→ 会话项，按最近沟通倒序。
+ * ts 是 19 位微秒时间戳（可能被 SQLite 当整数返回），按 BigInt 比较；没有消息时间的排后面。
+ * @param {Array} rows
+ * @param {string} ownerUid
+ * @returns {Array}
+ */
+function parseConversationProfiles(rows, ownerUid) {
+  const arr = Array.isArray(rows) ? rows : [];
+  const entries = [];
+  arr.forEach((row, idx) => {
+    if (!row) return;
+    let prof = null;
+    try {
+      prof = typeof row.data === 'string' ? JSON.parse(row.data) : row.data;
+    } catch (_e) {
+      prof = null;
+    }
+    const item = toConversationItem(prof, row.conversation_id, ownerUid);
+    if (!item) return;
+    item.lastTs = row.ts == null ? '' : String(row.ts);
+    entries.push({ item, idx });
+  });
+  const tsNum = (s) => {
+    if (!s) return null;
+    try { return BigInt(s); } catch (_e) { return null; }
+  };
+  entries.sort((a, b) => {
+    const ta = tsNum(a.item.lastTs);
+    const tb = tsNum(b.item.lastTs);
+    if (ta == null && tb == null) return a.idx - b.idx;
+    if (ta == null) return 1;
+    if (tb == null) return -1;
+    if (ta === tb) return a.idx - b.idx;
+    return ta > tb ? -1 : 1;
+  });
+  return entries.map((x) => x.item);
+}
+
+/**
+ * 会话搜索过滤：命中「标题 / 副标题 / 成员昵称」任一即保留，按传入顺序（已按最近沟通排序）截断。
+ * @param {Array} list
+ * @param {string} query 关键字（空串 = 不过滤，返回最近的 limit 条）
+ * @param {number} limit
+ * @returns {Array}
+ */
+function filterConversations(list, query, limit) {
+  const arr = Array.isArray(list) ? list : [];
+  const q = String(query == null ? '' : query).trim().toLowerCase();
+  const max = Math.max(1, Number(limit) || SHARE_CONV_LIMIT);
+  const matched = !q
+    ? arr
+    : arr.filter((c) =>
+      String(c.title || '').toLowerCase().includes(q)
+      || String(c.subtitle || '').toLowerCase().includes(q)
+      || (Array.isArray(c.members) ? c.members : []).some((n) => String(n || '').toLowerCase().includes(q))
+    );
+  return matched.slice(0, max);
+}
+
+/**
+ * `qz conversation search` 的两种返回形状统一成「会话档案」数组：
+ *  - --name → data 是 [{uid, nickname, conversations:[...]}]
+ *  - --uid  → data 是 {uid, nickname, conversations:[...]}
+ * 会话对象是 camelCase（conversationId/isGroup/name/users），这里转成
+ * conversation_profiles 的 snake_case 形状，复用 toConversationItem。
+ * @param {any} data
+ * @returns {Array}
+ */
+function normalizeSearchConversations(data) {
+  let groups = [];
+  if (Array.isArray(data)) groups = data;
+  else if (data && Array.isArray(data.conversations)) groups = [data];
+  const out = [];
+  const seen = new Set();
+  for (const g of groups) {
+    const convs = g && Array.isArray(g.conversations) ? g.conversations : [];
+    for (const c of convs) {
+      const id = String((c && (c.conversationId || c.conversation_id)) || '');
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      out.push({
+        conversation: {
+          conversation_id: id,
+          is_group: Number(c.isGroup || c.is_group) === 1 ? 1 : 0,
+          name: c.name || c.teamName || '',
+          avatar: c.avatar || ''
+        },
+        users: Array.isArray(c.users) ? c.users : []
+      });
+    }
+  }
+  return out;
+}
+
+/**
  * 该位置的 @ 是否属于邮箱地址（a@b.com / test@example.com）。
  * 判据：@ 前紧跟邮箱本地部分字符，且 @ 后是 name.tld。
  */
@@ -923,6 +1283,11 @@ module.exports = {
   makeNotifyText,
   sortContactsByLastActive,
   attachAgentTitles,
+  // 转发到会话：会话项解析 / 搜索过滤（纯函数，单测覆盖）
+  toConversationItem,
+  parseConversationProfiles,
+  filterConversations,
+  normalizeSearchConversations,
   bundledCliEntry,
   stripAnsi,
   extractQrBlock,

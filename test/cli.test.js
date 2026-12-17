@@ -17,6 +17,10 @@ const {
   makeNotifyText,
   sortContactsByLastActive,
   attachAgentTitles,
+  toConversationItem,
+  parseConversationProfiles,
+  filterConversations,
+  normalizeSearchConversations,
   bundledCliEntry,
   stripAnsi,
   extractQrBlock,
@@ -758,4 +762,172 @@ test('resetAuthCache: 未创建坏候选集合时也不抛错', () => {
   const cli = new QzCli({ appPath: makeFakeAppPath('console.log("{}")') });
   assert.doesNotThrow(() => cli.resetAuthCache());
   assert.strictEqual(cli._ownerUidCache, null);
+});
+
+// ============ 转发到会话：会话项解析 / 排序 / 搜索 ============
+const OWNER = 'me-uid';
+
+test('toConversationItem: 单聊标题取对方昵称，副标题带对方默认助理名', () => {
+  const item = toConversationItem({
+    conversation: { conversation_id: 'c1', is_group: 0 },
+    users: [
+      { uid: 'u2', nickname: '罗健辉', avatar: 'https://x/a.png', agent: { id: 98, title: '大聪明' } },
+      { uid: OWNER, nickname: '疯狐狸' }
+    ]
+  }, 'c1', OWNER);
+  assert.strictEqual(item.conversationId, 'c1');
+  assert.strictEqual(item.title, '罗健辉', '不能显示自己的昵称');
+  assert.strictEqual(item.subtitle, '和 大聪明 的会话');
+  assert.strictEqual(item.isGroup, false, '单聊 isGroup 必须是布尔 false');
+  assert.deepStrictEqual(item.members, ['罗健辉', '疯狐狸']);
+});
+
+test('toConversationItem: 单聊有备注（link_name）时优先显示备注', () => {
+  const item = toConversationItem({
+    conversation: { conversation_id: 'c1', is_group: 0 },
+    users: [
+      { uid: 'u2', nickname: '王晔', link_name: '王晔（朋友）' },
+      { uid: OWNER, nickname: '我' }
+    ]
+  }, 'c1', OWNER);
+  assert.strictEqual(item.title, '王晔（朋友）');
+});
+
+test('toConversationItem: 群聊用群名 + 人数', () => {
+  const item = toConversationItem({
+    conversation: { conversation_id: 'g1', is_group: 1, name: '猎豹备份大师', avatar: 'https://x/g.png' },
+    users: [{ uid: OWNER, nickname: '我' }, { uid: 'u2', nickname: '达达' }]
+  }, 'g1', OWNER);
+  assert.strictEqual(item.title, '猎豹备份大师');
+  assert.strictEqual(item.subtitle, '群聊 · 2 人');
+  assert.strictEqual(item.isGroup, true, '群聊 isGroup 必须是布尔 true');
+});
+
+test('toConversationItem: 只有自己的助理会话用助理名兜底', () => {
+  const item = toConversationItem({
+    conversation: { conversation_id: 's1', is_group: 0, name: 'hermes_agent_rd' },
+    users: [{ uid: OWNER, nickname: '我', agent: { id: 421, title: 'Q助理项目小助理' } }]
+  }, 's1', OWNER);
+  assert.strictEqual(item.title, 'Q助理项目小助理');
+  assert.strictEqual(item.subtitle, '我的助理会话');
+});
+
+test('toConversationItem: Q助理电脑机器人会话显示助理名 + 电脑名', () => {
+  const item = toConversationItem({
+    conversation: {
+      conversation_id: 'm1',
+      is_group: 0,
+      is_aimachine: 1,
+      assistant_name: 'Cindy-总经理助理',
+      computer_name: '公司m4',
+      type: 'Q助理电脑机器人'
+    },
+    users: [{ uid: OWNER, nickname: '疯狐狸' }]
+  }, 'm1', OWNER);
+  assert.strictEqual(item.title, 'Cindy-总经理助理');
+  assert.strictEqual(item.subtitle, 'Q助理电脑机器人 · 公司m4');
+});
+
+test('toConversationItem: 既无对方也无助理名/会话名的会话不展示', () => {
+  const item = toConversationItem({
+    conversation: { conversation_id: 'x1', is_group: 0 },
+    users: [{ uid: OWNER, nickname: '我' }]
+  }, 'x1', OWNER);
+  assert.strictEqual(item, null, '无法识别的会话不该在转发列表里显示成「我的会话」');
+});
+
+test('toConversationItem: 缺 data / 缺会话 id 返回 null', () => {
+  assert.strictEqual(toConversationItem(null, 'c1', OWNER), null);
+  assert.strictEqual(toConversationItem({}, '', OWNER), null);
+});
+
+test('parseConversationProfiles: 按最近消息倒序，无时间的排后，坏 JSON 跳过', () => {
+  const rows = [
+    { conversation_id: 'old', data: JSON.stringify({ conversation: { conversation_id: 'old' }, users: [{ uid: 'u1', nickname: '甲' }] }), ts: '100' },
+    { conversation_id: 'new', data: JSON.stringify({ conversation: { conversation_id: 'new' }, users: [{ uid: 'u2', nickname: '乙' }] }), ts: '300' },
+    { conversation_id: 'none', data: JSON.stringify({ conversation: { conversation_id: 'none' }, users: [{ uid: 'u3', nickname: '丙' }] }), ts: '' },
+    { conversation_id: 'mid', data: JSON.stringify({ conversation: { conversation_id: 'mid' }, users: [{ uid: 'u4', nickname: '丁' }] }), ts: '200' },
+    { conversation_id: 'bad', data: '{not json', ts: '999' }
+  ];
+  const list = parseConversationProfiles(rows, OWNER);
+  assert.deepStrictEqual(list.map((c) => c.conversationId), ['new', 'mid', 'old', 'none']);
+  assert.strictEqual(list[0].lastTs, '300');
+});
+
+test('parseConversationProfiles: 19 位微秒时间戳按数值比较（不是字典序）', () => {
+  const mk = (id, ts) => ({ conversation_id: id, data: JSON.stringify({ conversation: { conversation_id: id }, users: [{ uid: 'u', nickname: id }] }), ts });
+  const list = parseConversationProfiles([mk('a', '1797329225930'), mk('b', '999999999999')], OWNER);
+  assert.deepStrictEqual(list.map((c) => c.conversationId), ['a', 'b'], '13 位 vs 12 位必须按数值比，不能按字符串长度');
+});
+
+test('filterConversations: 空关键字返回最近的 limit 条', () => {
+  const list = Array.from({ length: 25 }, (_, i) => ({ conversationId: 'c' + i, title: '会话' + i, subtitle: '', members: [] }));
+  assert.strictEqual(filterConversations(list, '', 10).length, 10);
+  assert.strictEqual(filterConversations(list, '', 10)[0].conversationId, 'c0');
+});
+
+test('filterConversations: 命中标题 / 成员昵称（忽略大小写）', () => {
+  const list = [
+    { conversationId: 'c1', title: '罗健辉', subtitle: '', members: ['罗健辉'] },
+    { conversationId: 'c2', title: 'Pitt', subtitle: '', members: ['Pitt'] },
+    { conversationId: 'c3', title: '项目群', subtitle: '群聊 · 3 人', members: ['达达', 'pitt'] }
+  ];
+  assert.deepStrictEqual(filterConversations(list, '健辉', 10).map((c) => c.conversationId), ['c1']);
+  assert.deepStrictEqual(filterConversations(list, 'pitt', 10).map((c) => c.conversationId), ['c2', 'c3'], '群成员昵称也要能搜到');
+  assert.deepStrictEqual(filterConversations(list, '不存在', 10), []);
+});
+
+test('normalizeSearchConversations: --name 数组 / --uid 对象两种形状都能展开并去重', () => {
+  const conv = {
+    conversationId: 'c1',
+    isGroup: 1,
+    name: '猎豹群',
+    users: [{ uid: OWNER, nickname: '我' }, { uid: 'u2', nickname: '达达' }]
+  };
+  const asArray = normalizeSearchConversations([{ uid: OWNER, conversations: [conv] }, { uid: OWNER, conversations: [conv] }]);
+  assert.strictEqual(asArray.length, 1, '同一会话重复出现只保留一条');
+  assert.strictEqual(asArray[0].conversation.conversation_id, 'c1');
+  assert.strictEqual(asArray[0].conversation.name, '猎豹群');
+  const asObject = normalizeSearchConversations({ uid: 'u2', conversations: [conv] });
+  assert.strictEqual(asObject.length, 1);
+  assert.deepStrictEqual(normalizeSearchConversations(null), []);
+});
+
+test('shareToConversation: 正文与 @ 通知完全一致（含分享页链接），走 message send --role 1', async () => {
+  const cli = new QzCli({ binPath: '/fake/qz' });
+  const calls = [];
+  cli.sendMessage = async (cid, body) => { calls.push({ cid, body }); return { ok: true, error: null }; };
+  const r = await cli.shareToConversation(' c1 ', '今天想到一个点子', '疯狐狸', 'https://ideanote.7373.com.cn/notes/x');
+  assert.strictEqual(r.ok, true);
+  assert.strictEqual(calls[0].cid, 'c1', '会话 id 必须去掉首尾空格');
+  assert.strictEqual(calls[0].body, makeNotifyText('疯狐狸', '今天想到一个点子', 'https://ideanote.7373.com.cn/notes/x'));
+});
+
+test('shareToConversation: 缺会话 id 不发请求', async () => {
+  const cli = new QzCli({ binPath: '/fake/qz' });
+  let sent = 0;
+  cli.sendMessage = async () => { sent += 1; return { ok: true }; };
+  const r = await cli.shareToConversation('', 'x', '我', '');
+  assert.strictEqual(r.ok, false);
+  assert.strictEqual(sent, 0);
+});
+
+test('listRecentConversations: 默认返回最近 10 条，query 在候选池上过滤', async () => {
+  const cli = new QzCli({ binPath: '/fake/qz' });
+  const pool = Array.from({ length: 30 }, (_, i) => ({
+    conversationId: 'c' + i,
+    title: i === 3 ? '罗健辉' : '会话' + i,
+    subtitle: '',
+    isGroup: 0,
+    avatar: '',
+    members: [],
+    lastTs: String(1000 - i)
+  }));
+  cli._conversationPool = async () => pool;
+  const all = await cli.listRecentConversations({});
+  assert.strictEqual(all.ok, true);
+  assert.strictEqual(all.conversations.length, 10, '默认只给最近 10 条');
+  assert.strictEqual(all.conversations[0].conversationId, 'c0');
+  const hit = await cli.listRecentConversations({ query: '健辉' });
+  assert.deepStrictEqual(hit.conversations.map((c) => c.conversationId), ['c3']);
 });

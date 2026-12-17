@@ -151,7 +151,10 @@ const cliState = {
   // qz CLI「已登录」后内部接口才给得出第二张图的 CDN 地址：
   // 用来验证「扫码成功后无需重启应用就自动补齐图片」
   afterQzLogin: false,
-  authCacheResets: 0
+  authCacheResets: 0,
+  // 转发到会话：记录会话列表查询关键字与真实发送调用（正文/分享页/会话 id）
+  convQueries: [],
+  shareCalls: []
 };
 function makeMockCli() {
   const sentMessages = [];
@@ -208,6 +211,28 @@ function makeMockCli() {
         ],
         ambiguous: []
       };
+    },
+    // 转发面板：最近会话（mock 14 条 → 默认只返回 10 条，验证上限与搜索过滤）
+    async listRecentConversations(opts) {
+      const o = opts || {};
+      const q = String(o.query || '').toLowerCase();
+      cliState.convQueries.push(q);
+      const all = Array.from({ length: 14 }, (_, i) => ({
+        conversationId: 'c_smoke_' + i,
+        title: i === 0 ? '测试联系人' : (i === 1 ? '项目讨论群' : '会话' + i),
+        subtitle: i === 1 ? '群聊 · 3 人' : '单聊',
+        isGroup: i === 1,
+        avatar: '',
+        members: i === 0 ? ['测试联系人'] : [],
+        lastTs: String(1000 - i)
+      }));
+      const list = q ? all.filter((c) => c.title.toLowerCase().includes(q)) : all;
+      return { ok: true, conversations: list.slice(0, Number(o.limit) || 10) };
+    },
+    // 转发：记录真实入参（正文必须与 @ 通知一致，含分享页 URL）
+    async shareToConversation(conversationId, text, senderName, pageUrl) {
+      cliState.shareCalls.push({ conversationId, text, senderName, pageUrl });
+      return { ok: true, error: null };
     },
     sentMessages
   };
@@ -1248,6 +1273,65 @@ const QR_SAMPLE = [
     })()`);
     console.log('SMOKE_SCROLL_SYNC=' + JSON.stringify({ scrollStep1, scrollStep2 }));
 
+    // ---- 转发到 Q助理会话（用户 2026-12-17 要求）：卡片「…」→ 转发 → 选会话 ----
+    // 断言链路：菜单有「转发」→ 浮层默认最多 10 条会话 → 搜索过滤 → 点选后按所选 cid 发送
+    // （正文/分享页与 @ 通知一致）→ 成功后关闭浮层；无命中显示提示；Esc 可关闭。
+    const shareStep = await win.webContents.executeJavaScript(`(async () => {
+      const wait = (ms) => new Promise(r => setTimeout(r, ms));
+      const out = {};
+      try {
+        const card = document.querySelector('.memo-card');
+        const modal = document.getElementById('share-modal');
+        out.modalHiddenAtStart = !!modal && modal.classList.contains('hidden');
+        card.querySelector('.memo-ellipsis').click();
+        await wait(80);
+        out.menuText = Array.prototype.map
+          .call(card.querySelectorAll('.memo-menu button'), (b) => b.textContent).join(',');
+        const shareBtn = card.querySelector('.memo-menu [data-action="share"]');
+        out.menuHasShare = !!shareBtn;
+        if (shareBtn) shareBtn.click();
+        await wait(600);
+        out.modalShown = !modal.classList.contains('hidden');
+        out.items = modal.querySelectorAll('.share-item').length;
+        out.firstTitle = modal.querySelector('.share-item-title') ? modal.querySelector('.share-item-title').textContent : '';
+        // 搜索：输入关键字 → 220ms 防抖后后端过滤
+        const input = document.getElementById('share-search');
+        input.value = '项目';
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+        await wait(700);
+        out.filteredItems = modal.querySelectorAll('.share-item').length;
+        out.filteredTitle = modal.querySelector('.share-item-title') ? modal.querySelector('.share-item-title').textContent : '';
+        // 点第一项 → 转发
+        const first = modal.querySelector('.share-item');
+        out.clickedCid = first ? first.dataset.cid : '';
+        if (first) first.click();
+        await wait(700);
+        out.modalClosedAfterShare = modal.classList.contains('hidden');
+        const toast = document.getElementById('toast');
+        out.toastText = toast ? toast.textContent : '';
+        out.toastVisible = !!toast && !toast.classList.contains('hidden');
+        // 无命中提示 + Esc 关闭
+        card.querySelector('.memo-ellipsis').click();
+        await wait(80);
+        const sb2 = card.querySelector('.memo-menu [data-action="share"]');
+        if (sb2) sb2.click();
+        await wait(500);
+        const input2 = document.getElementById('share-search');
+        input2.value = 'zzz不存在';
+        input2.dispatchEvent(new Event('input', { bubbles: true }));
+        await wait(800);
+        out.emptyItems = modal.querySelectorAll('.share-item').length;
+        out.emptyText = document.getElementById('share-status').textContent;
+        document.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await wait(200);
+        out.closedByEsc = modal.classList.contains('hidden');
+      } catch (e) {
+        out.err = String((e && e.message) || e);
+      }
+      return out;
+    })()`);
+    console.log('SMOKE_SHARE=' + JSON.stringify({ shareStep, shareCalls: cliState.shareCalls, convQueries: cliState.convQueries }));
+
     const image = await win.webContents.capturePage();
     fs.writeFileSync(path.join(__dirname, 'screenshot.png'), image.toPNG());
 
@@ -1446,6 +1530,23 @@ const QR_SAMPLE = [
         && scrollStep2.firstIsRemoteNew === true                      // 新笔记渲染在首位
         && scrollStep2.afterScroll === 0                              // 同步后已回到顶部
         && scrollStep2.cardsClean === 2,                              // 临时笔记按 id 清理干净（不影响 c71）
+      // 转发到 Q助理会话（用户 2026-12-17 要求）：菜单项 / 默认最近 10 条 / 搜索 / 按所选会话发送
+      c130: shareStep.modalHiddenAtStart === true
+        && shareStep.menuHasShare === true
+        && shareStep.menuText === '编辑,转发,展示到桌面,删除',
+      c131: shareStep.modalShown === true
+        && shareStep.items === 10                                    // mock 有 14 条，默认只展示最近 10 条
+        && shareStep.firstTitle === '测试联系人',
+      c132: shareStep.filteredItems === 1 && shareStep.filteredTitle === '项目讨论群',
+      c133: cliState.shareCalls.length === 1
+        && cliState.shareCalls[0].conversationId === shareStep.clickedCid    // 发到用户点选的那个会话
+        && /smoke_abc123/.test(String(cliState.shareCalls[0].pageUrl || ''))  // 与 @ 通知一致：带分享页链接
+        && String(cliState.shareCalls[0].text || '').trim().length > 0,
+      c134: shareStep.modalClosedAfterShare === true
+        && shareStep.toastVisible === true
+        && /已转发到/.test(String(shareStep.toastText || '')),
+      c135: shareStep.emptyItems === 0 && /没有匹配的会话/.test(String(shareStep.emptyText || '')),
+      c136: shareStep.closedByEsc === true && !shareStep.err,
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
     if (failed.length) console.log('SMOKE_FAILED=' + JSON.stringify(failed));

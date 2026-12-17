@@ -50,6 +50,11 @@
     qzLoginStatus: $('#qz-login-status'),
     qzLoginRefresh: $('#qz-login-refresh'),
     qzLoginCancel: $('#qz-login-cancel'),
+    shareModal: $('#share-modal'),
+    shareClose: $('#share-close'),
+    shareSearch: $('#share-search'),
+    shareList: $('#share-list'),
+    shareStatus: $('#share-status'),
     userAvatar: $('#user-avatar'),
     userName: $('#user-name'),
     syncRefresh: $('#sync-refresh'),
@@ -782,6 +787,10 @@
     const editBtn = document.createElement('button');
     editBtn.textContent = '编辑';
     editBtn.dataset.action = 'edit';
+    const shareBtn = document.createElement('button');
+    shareBtn.textContent = '转发';
+    shareBtn.dataset.action = 'share';
+    shareBtn.title = '转发到 Q助理会话';
     const widgetBtn = document.createElement('button');
     widgetBtn.textContent = '展示到桌面';
     widgetBtn.dataset.action = 'widget';
@@ -790,7 +799,7 @@
     delBtn.textContent = state.pendingDeleteId === String(memo.id) ? '确认删除？' : '删除';
     delBtn.dataset.action = 'delete';
     delBtn.classList.add('danger');
-    menu.appendChild(editBtn); menu.appendChild(widgetBtn); menu.appendChild(delBtn);
+    menu.appendChild(editBtn); menu.appendChild(shareBtn); menu.appendChild(widgetBtn); menu.appendChild(delBtn);
     card.appendChild(menu);
 
     return card;
@@ -1580,6 +1589,11 @@
         closeMenus();
         state.editingId = id;
         renderList();
+      } else if (action === 'share') {
+        // 转发到 Q助理会话：打开会话选择浮层（默认最近 10 条，可搜索）
+        const memo = state.memos.find((m) => String(m.id) === String(id));
+        closeMenus();
+        if (memo) openSharePanel(memo);
       } else if (action === 'widget') {
         // 展示到桌面：把这条笔记推送到桌面小组件
         const memo = state.memos.find((m) => String(m.id) === String(id));
@@ -1630,6 +1644,28 @@
         }
       }
     });
+    // 转发面板：点会话即转发、搜索（防抖 220ms）、点背景/× /Esc 关闭
+    if (el.shareModal) {
+      el.shareModal.addEventListener('click', (e) => {
+        if (e.target === el.shareModal) { closeSharePanel(); return; }
+        const item = e.target.closest('.share-item');
+        if (!item) return;
+        const titleEl = item.querySelector('.share-item-title');
+        shareToConversation(item.dataset.cid, titleEl ? titleEl.textContent : '');
+      });
+      if (el.shareClose) el.shareClose.addEventListener('click', () => closeSharePanel());
+      if (el.shareSearch) {
+        el.shareSearch.addEventListener('input', () => {
+          const q = el.shareSearch.value.trim();
+          clearTimeout(shareState.timer);
+          shareState.timer = setTimeout(() => { loadShareConversations(q); }, 220);
+        });
+      }
+      document.addEventListener('keydown', (e) => {
+        if (e.key === 'Escape' && !el.shareModal.classList.contains('hidden')) closeSharePanel();
+      });
+    }
+
     // 点击外部关闭菜单
     document.addEventListener('click', (e) => {
       if (!e.target.closest('.memo-ellipsis') && !e.target.closest('.memo-menu')) closeMenus();
@@ -2227,6 +2263,132 @@
       else if (notify && notify.error) showToast('已保存，但 @通知不可用：' + notify.error, 4000);
     } catch (e) {
       console.warn('[mentions] 通知失败: ' + ((e && e.message) || e));
+    }
+  }
+
+  // ---------- 转发到 Q助理会话（卡片「…」→ 转发） ----------
+  // 会话列表由主进程读 qz CLI 缓存给出（默认最近 10 条，可按会话名/成员昵称搜索）；
+  // 发送走 mentions.share：正文与 @ 通知完全一致（发送者 + 全文 + 分享页链接），以本人名义发出。
+  const shareState = { memoId: '', seq: 0, timer: null, busy: false, items: [] };
+
+  function shareItemEl(c) {
+    const btn = document.createElement('button');
+    btn.type = 'button';
+    btn.className = 'share-item';
+    btn.dataset.cid = c.conversationId;
+    const av = document.createElement('span');
+    av.className = 'share-avatar';
+    const initial = String(c.title || '会').slice(0, 1);
+    av.textContent = initial;
+    if (c.avatar) {
+      const img = document.createElement('img');
+      img.alt = '';
+      img.src = c.avatar;
+      // 头像加载失败回退到首字，绝不显示破图
+      img.addEventListener('error', () => { if (img.parentNode) img.remove(); });
+      av.appendChild(img);
+    }
+    const main = document.createElement('span');
+    main.className = 'share-item-main';
+    const title = document.createElement('span');
+    title.className = 'share-item-title';
+    title.textContent = c.title || '未命名会话';
+    const sub = document.createElement('span');
+    sub.className = 'share-item-sub';
+    sub.textContent = c.subtitle || (c.isGroup ? '群聊' : '单聊');
+    main.appendChild(title);
+    main.appendChild(sub);
+    btn.appendChild(av);
+    btn.appendChild(main);
+    return btn;
+  }
+
+  function renderShareList(items, statusText) {
+    el.shareList.innerHTML = '';
+    el.shareStatus.textContent = statusText || '';
+    if (!items || !items.length) return;
+    const frag = document.createDocumentFragment();
+    items.forEach((c) => frag.appendChild(shareItemEl(c)));
+    el.shareList.appendChild(frag);
+  }
+
+  /**
+   * 拉会话列表（seq 递增丢弃过期响应：搜索时连续输入会有多个在途 IPC）。
+   * 未登录 / qz CLI 不可用 → 提示话术并尽量拉起扫码（与 @ 联系人同一条链路）。
+   */
+  async function loadShareConversations(query) {
+    const seq = ++shareState.seq;
+    // 已有列表（搜索中）保持原样，不清空也不写「正在搜索…」：
+    // 过期请求会被 seq 丢弃，若先写状态行就可能残留一句「正在搜索…」再也清不掉
+    if (!shareState.items.length) renderShareList([], '正在加载…');
+    try {
+      const res = await window.ideaNote.mentions.conversations(query || '');
+      if (seq !== shareState.seq) return;
+      const list = (res && Array.isArray(res.conversations)) ? res.conversations : [];
+      shareState.items = list;
+      if (res && res.ok === false) {
+        renderShareList([], res.error || '无法获取会话列表');
+        if (res.reason === 'AUTH_FAILED' || /未登录/.test(String(res.error || ''))) maybeAutoQzLogin(true);
+        return;
+      }
+      renderShareList(list, list.length ? '' : (query ? '没有匹配的会话' : '暂无最近会话'));
+    } catch (err) {
+      if (seq !== shareState.seq) return;
+      shareState.items = [];
+      console.warn('[share] 拉取会话列表失败: ' + ((err && err.message) || err));
+      renderShareList([], '无法获取会话列表');
+    }
+  }
+
+  function openSharePanel(memo) {
+    const api = window.ideaNote && window.ideaNote.mentions;
+    if (!api || typeof api.conversations !== 'function' || typeof api.share !== 'function') {
+      showToast('当前版本不支持转发');
+      return;
+    }
+    if (!memo || !String(memo.content || '').trim()) {
+      showToast('这条笔记没有内容可转发');
+      return;
+    }
+    shareState.memoId = String(memo.id || '');
+    shareState.busy = false;
+    shareState.items = [];
+    el.shareSearch.value = '';
+    el.shareModal.classList.remove('hidden');
+    renderShareList([], '正在加载…');
+    loadShareConversations('');
+    // 浮层刚显示时 input 才有布局，延迟一帧聚焦（立即 focus 在隐藏节点上无效）
+    setTimeout(() => { try { el.shareSearch.focus(); } catch (_e) { /* noop */ } }, 40);
+  }
+
+  function closeSharePanel() {
+    shareState.seq += 1; // 丢弃在途响应，避免关闭后又往空列表里塞数据
+    shareState.busy = false;
+    clearTimeout(shareState.timer);
+    shareState.timer = null;
+    el.shareModal.classList.add('hidden');
+    el.shareList.innerHTML = '';
+    el.shareStatus.textContent = '';
+  }
+
+  async function shareToConversation(cid, title) {
+    if (shareState.busy || !cid) return;
+    const memo = state.memos.find((m) => String(m.id) === String(shareState.memoId));
+    if (!memo) { closeSharePanel(); return; }
+    shareState.busy = true;
+    el.shareStatus.textContent = '正在转发…';
+    try {
+      const r = await window.ideaNote.mentions.share(memo.content || '', memo.id, cid);
+      if (r && r.ok) {
+        closeSharePanel();
+        showToast('已转发到「' + (title || '会话') + '」');
+      } else {
+        el.shareStatus.textContent = '转发失败：' + ((r && r.error) || '未知错误');
+      }
+    } catch (err) {
+      el.shareStatus.textContent = '转发失败：' + ((err && err.message) || '未知错误');
+    } finally {
+      shareState.busy = false;
     }
   }
 
