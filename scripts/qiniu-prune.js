@@ -298,13 +298,21 @@ async function main(argv) {
   };
 
   if (!opts.json) {
-    say(`[qiniu-prune] 桶=${cfg.bucket} 前缀=${prefix} 模式=${opts.apply ? 'APPLY（真删）' : 'DRY-RUN（不删）'}`);
-    say(`[qiniu-prune] 对象 ${items.length} 个，版本 ${plan.versions.length} 个：${plan.versions.join(', ')}`);
-    say(`[qiniu-prune] 清单版本：${manifest.versions.join(', ') || '未取到'}${manifest.notes.length ? ' | ' + manifest.notes.join('; ') : ''}`);
-    say(`[qiniu-prune] 保留版本（最新 ${opts.keep} 个 + 清单/指定版本）：${plan.keepVersions.join(', ') || '（无）'}`);
-    say(`[qiniu-prune] 待删版本 ${plan.removeVersions.length} 个 / 对象 ${plan.removeObjects.length} 个 / ${human(plan.removeBytes)}`);
-    if (plan.unknownKeys.length) {
-      say(`[qiniu-prune] 未识别对象 ${plan.unknownKeys.length} 个（一律保留）：${plan.unknownKeys.join(', ')}`);
+    if (!plan.removeObjects.length) {
+      // 无事可做时只留一行（每周定时回执不该刷屏）
+      say(
+        `[qiniu-prune] 无需清理：${prefix} 共 ${items.length} 个对象，版本 ${plan.versions.join(', ') || '（无）'}` +
+          `，保留 keep=${opts.keep}`
+      );
+    } else {
+      say(`[qiniu-prune] 桶=${cfg.bucket} 前缀=${prefix} 模式=${opts.apply ? 'APPLY（真删）' : 'DRY-RUN（不删）'}`);
+      say(`[qiniu-prune] 对象 ${items.length} 个，版本 ${plan.versions.length} 个：${plan.versions.join(', ')}`);
+      say(`[qiniu-prune] 清单版本：${manifest.versions.join(', ') || '未取到'}${manifest.notes.length ? ' | ' + manifest.notes.join('; ') : ''}`);
+      say(`[qiniu-prune] 保留版本（最新 ${opts.keep} 个 + 清单/指定版本）：${plan.keepVersions.join(', ') || '（无）'}`);
+      say(`[qiniu-prune] 待删版本 ${plan.removeVersions.length} 个 / 对象 ${plan.removeObjects.length} 个 / ${human(plan.removeBytes)}`);
+      if (plan.unknownKeys.length) {
+        say(`[qiniu-prune] 未识别对象 ${plan.unknownKeys.length} 个（一律保留）：${plan.unknownKeys.join(', ')}`);
+      }
     }
   }
 
@@ -317,7 +325,6 @@ async function main(argv) {
 
   if (!plan.removeObjects.length) {
     if (opts.json) say(JSON.stringify({ ...summary, result: 'nothing-to-prune' }));
-    else say('[qiniu-prune] 没有需要清理的旧版本，结束');
     return 0;
   }
 
