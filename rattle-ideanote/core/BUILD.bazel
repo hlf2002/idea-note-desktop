@@ -1,0 +1,15 @@
+# Copyright 2026 换呗科技
+# SPDX-License-Identifier: MIT
+
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+rattle_library(
+    name = "ideanote_core",
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "core_test",
+    size = "small",
+    crate = ":ideanote_core",
+)
