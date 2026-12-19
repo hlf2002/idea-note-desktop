@@ -25,10 +25,31 @@ Electron 界面 + Q助理同步 + 图片上传这一整层无法用 Rattle 实�
 ```
 rattle-ideanote/
 ├── MODULE.bazel          # 独立 Bazel 模块，local_path_override 指向本机 Rattle 仓库
-├── core/src/lib.rt       # ideanote_core：核心纯函数 + 15 个 #[test]
-├── cli/src/main.rt       # ideanote_cli：从 stdin 读导出数据，做统计与筛选
-└── cli/sample.tsv        # 示例数据（id \t 毫秒时间戳 \t 正文）
+├── core/src/lib.rt       # ideanote_core（Rattle）：核心纯函数 + 15 个 #[test]
+├── cli/src/main.rt       # ideanote_cli（Rattle）：从 stdin 读导出数据，做统计与筛选
+├── cli/sample.tsv        # 示例数据（id \t 毫秒时间戳 \t 正文）
+└── rust-core/            # ideanote_core 的 Rust 实现（能真跑，见下节）
+    ├── Cargo.toml
+    └── src/{lib.rs,main.rs}
 ```
+
+## Rust 版（`rust-core/`，可编译可运行）
+
+Rattle 只支持 x86-64 Linux，无法进客户端；同一套逻辑用 Rust 重写了一份，
+零外部依赖、跨平台、可直接被 Tauri 后端或服务器复用。
+
+```sh
+cd rust-core
+cargo test                                   # 16 个单测
+cargo run -- stats   < ../cli/sample.tsv
+cargo run -- tag 工作 < ../cli/sample.tsv
+cargo run -- day 2026-01-01 < ../cli/sample.tsv
+cargo run -- search 复盘 < ../cli/sample.tsv
+cargo run -- export  < ../cli/sample.tsv      # 回写，验证转义对称
+```
+
+验证状态：`cargo test` 16 通过；与桌面端 JS 实现做交叉校验 9/9 一致
+（统计行、三类命中数、三类命中 id、@ 提及邮箱排除、导出逐字节一致）。
 
 数据格式：每行 `id \t 毫秒时间戳 \t 正文`，正文里的换行写成 `\n`、制表符写成 `\t`。
 时区固定东八区（480 分钟），与桌面端 `dayKey()` 的本地日期一致。
