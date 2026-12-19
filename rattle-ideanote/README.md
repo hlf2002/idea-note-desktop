@@ -51,6 +51,21 @@ cargo run -- export  < ../cli/sample.tsv      # 回写，验证转义对称
 验证状态：`cargo test` 16 通过；与桌面端 JS 实现做交叉校验 9/9 一致
 （统计行、三类命中数、三类命中 id、@ 提及邮箱排除、导出逐字节一致）。
 
+## 影子比对（真实数据）
+
+`scripts/shadow-compare.js` 拿本机真实缓存（只读）里的全部笔记，同时跑 Rust 实现与
+桌面端线上实现（直接 `require` `renderer/tags.js` / `qz/cli.js`），逐条比对：
+
+```sh
+cargo build --manifest-path rattle-ideanote/rust-core/Cargo.toml
+TZ=Asia/Shanghai node rattle-ideanote/scripts/shadow-compare.js           # 全量
+TZ=Asia/Shanghai node rattle-ideanote/scripts/shadow-compare.js --limit 20 --verbose
+```
+
+覆盖：导出回写逐字节、统计行、逐条标签提取、全部标签筛选、全部日期筛选、
+搜索抽样（40 词）、逐条 @ 提及。退出码 0/1/2 = 一致/有差异/环境问题。
+最近一次：529 条真实笔记、31 标签、283 天、40 词，**7 项全过，2.1 秒**。
+
 数据格式：每行 `id \t 毫秒时间戳 \t 正文`，正文里的换行写成 `\n`、制表符写成 `\t`。
 时区固定东八区（480 分钟），与桌面端 `dayKey()` 的本地日期一致。
 

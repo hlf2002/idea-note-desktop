@@ -69,6 +69,13 @@ fn print_export(memos: &[Memo]) {
     }
 }
 
+fn print_tags(memos: &[Memo]) {
+    // 每行 `id \t tag1|tag2|...`，供影子比对逐条对比标签提取
+    for m in memos {
+        println!("{}\t{}", m.id, m.tags.join("|"));
+    }
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let memos = read_memos();
@@ -81,6 +88,7 @@ fn main() {
     match mode {
         "stats" => print_stats(&memos),
         "export" => print_export(&memos),
+        "tags" => print_tags(&memos),
         "tag" | "day" | "search" => {
             let Some(value) = args.get(2) else {
                 eprintln!("缺少参数：{mode}");
