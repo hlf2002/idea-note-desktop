@@ -112,7 +112,8 @@ class MemoStore {
 }
 
 // 与 tags.js 保持同一规则（避免循环依赖，内联一份）
-const TAG_RE = /#([\u4e00-\u9fa5A-Za-z_][\u4e00-\u9fa5A-Za-z0-9_-]*)/g;
+// 2026-12-19 放宽首字符：允许数字开头，与服务端提取规则对齐
+const TAG_RE = /#([\u4e00-\u9fa5A-Za-z0-9_][\u4e00-\u9fa5A-Za-z0-9_-]*)/g;
 function extractTags(content) {
   const seen = {};
   const result = [];

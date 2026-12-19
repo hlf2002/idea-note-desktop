@@ -1,0 +1,914 @@
+// Copyright 2026 换呗科技
+// SPDX-License-Identifier: MIT
+
+//! 灵感笔记（idea-note）核心领域逻辑的 Rattle 重写。
+//!
+//! 这一层只做「纯函数」：标签提取、@ 提及解析、互斥筛选、按天统计、
+//! 联系人排序/截断、@ 通知与转发文案。它刻意不碰 UI、网络、子进程，
+//! 因为 Rattle 只支持 x86-64 Linux 且没有 GUI/HTTP 客户端。
+//!
+//! 语义基线是桌面端 renderer/tags.js、renderer/app.js、qz/cli.js 的现有实现，
+//! 每条规则都带#[test]覆盖（见文件末尾）。
+
+#![dialect(Rust)]
+
+// ---------------------------------------------------------------------------
+// 字符集判定（严格对齐 JS 正则的字符类）
+// ---------------------------------------------------------------------------
+
+/// 标签名首字符：中文 / 字母 / 数字 / 下划线（2026-12-19 放宽，允许数字开头）
+fn is_tag_start(c: char) -> bool {
+    is_cjk(c) || is_ascii_alnum(c) || c == '_'
+}
+
+/// 标签名后续字符：中文 / 字母 / 数字 / 下划线 / 连字符
+fn is_tag_char(c: char) -> bool {
+    is_cjk(c) || is_ascii_alnum(c) || c == '_' || c == '-'
+}
+
+/// @ 昵称字符：中文 / 字母 / 数字 / 下划线 / 连字符
+fn is_mention_char(c: char) -> bool {
+    is_cjk(c) || is_ascii_alnum(c) || c == '_' || c == '-'
+}
+
+fn is_cjk(c: char) -> bool {
+    let n: u32 = c as u32;
+    n >= 0x4e00u32 && n <= 0x9fa5u32
+}
+
+fn is_ascii_alpha(c: char) -> bool {
+    (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z')
+}
+
+fn is_ascii_digit(c: char) -> bool {
+    c >= '0' && c <= '9'
+}
+
+fn is_ascii_alnum(c: char) -> bool {
+    is_ascii_alpha(c) || is_ascii_digit(c)
+}
+
+/// 邮箱本地部分的字符（qz/cli.js 的 EMAIL_LOCAL_RE）
+fn is_email_local(c: char) -> bool {
+    is_ascii_alnum(c) || c == '.' || c == '_' || c == '%' || c == '+' || c == '-'
+}
+
+// ---------------------------------------------------------------------------
+// 笔记
+// ---------------------------------------------------------------------------
+
+/// 一条笔记。content 是正文，tags 由正文推导，不再单独存储。
+#[derive(Debug, Clone)]
+pub struct Memo {
+    pub id: String,
+    pub created_at: i64,
+    pub content: String,
+    pub tags: Vec<String>,
+}
+
+impl Memo {
+    pub fn new(id: &str, created_at: i64, content: &str) -> Memo {
+        Memo {
+            id: String::from(id),
+            created_at,
+            content: String::from(content),
+            tags: extract_tags(content),
+        }
+    }
+}
+
+/// 解析一行导出数据：`id \t 毫秒时间戳 \t 正文`，正文里的换行是字面量 `\n`、
+/// 制表符是字面量 `\t`（导出侧负责转义）。格式不对返回 None。
+pub fn parse_memo_line(line: &str) -> Option<Memo> {
+    let parts: Vec<&str> = line.splitn(3, '\t').collect();
+    if parts.len() < 3 {
+        return None;
+    }
+    let id = parts[0].trim();
+    let content = unescape(parts[2].trim_end_matches('\r'));
+    if id.is_empty() {
+        return None;
+    }
+    let created_at = match parse_i64(parts[1].trim()) {
+        Some(v) => v,
+        None => return None,
+    };
+    Some(Memo::new(id, created_at, &content))
+}
+
+fn parse_i64(text: &str) -> Option<i64> {
+    let mut value: i64 = 0;
+    let mut digits: usize = 0;
+    let mut negative = false;
+    for c in text.chars() {
+        if c == '-' && digits == 0 && !negative {
+            negative = true;
+        } else if is_ascii_digit(c) {
+            let d = (c as u32) - ('0' as u32);
+            value = value * 10 + (d as i64);
+            digits += 1;
+        } else {
+            return None;
+        }
+    }
+    if digits == 0 {
+        return None;
+    }
+    Some(if negative { -value } else { value })
+}
+
+fn unescape(text: &str) -> String {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out = String::new();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        if chars[i] == '\\' && i + 1 < chars.len() {
+            let next = chars[i + 1];
+            if next == 'n' {
+                out.push('\n');
+                i += 2;
+            } else if next == 't' {
+                out.push('\t');
+                i += 2;
+            } else if next == '\\' {
+                out.push('\\');
+                i += 2;
+            } else {
+                out.push('\\');
+                i += 1;
+            }
+        } else {
+            out.push(chars[i]);
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 从正文提取全部标签，去重且保持出现顺序。
+pub fn extract_tags(text: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        if chars[i] == '#' {
+            let start: usize = i + 1;
+            let mut j: usize = start;
+            let mut first: bool = true;
+            while j < chars.len() {
+                let ok = if first {
+                    is_tag_start(chars[j])
+                } else {
+                    is_tag_char(chars[j])
+                };
+                if !ok {
+                    break;
+                }
+                first = false;
+                j += 1;
+            }
+            if j > start {
+                let name: String = chars[start..j].iter().copied().collect();
+                if !out.iter().any(|t| *t == name) {
+                    out.push(name);
+                }
+            }
+            i = if j > start { j } else { start };
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 一条 @ 提及：raw 是正文里的原文（含 @），name 是昵称。
+#[derive(Debug, Clone)]
+pub struct Mention {
+    pub raw: String,
+    pub name: String,
+}
+
+/// `a@b.com` 里的 @ 不算提及：@ 前是邮箱本地字符，且 @ 后是域名形状。
+/// 归一化后比较，所以先收集正文的字符数组。
+pub fn is_email_at(chars: &[char], at_index: usize) -> bool {
+    if at_index == 0 || at_index >= chars.len() {
+        return false;
+    }
+    if !is_email_local(chars[at_index - 1]) {
+        return false;
+    }
+    // 域名：label(.label)* 且最后一段至少 2 个字母
+    let mut j: usize = at_index + 1;
+    let mut labels: usize = 0;
+    let mut last_len: usize = 0;
+    while j < chars.len() {
+        let mut len: usize = 0;
+        while j < chars.len() && (is_ascii_alnum(chars[j]) || chars[j] == '-' || chars[j] == '_') {
+            j += 1;
+            len += 1;
+        }
+        if len == 0 {
+            return false;
+        }
+        labels += 1;
+        last_len = len;
+        if j < chars.len() && chars[j] == '.' {
+            j += 1;
+        } else {
+            break;
+        }
+    }
+    if labels < 2 {
+        return false;
+    }
+    // 最后一段必须是字母（且 ≥ 2 位）
+    if last_len < 2 {
+        return false;
+    }
+    let mut k: usize = at_index + 1;
+    let mut last_start: usize = k;
+    while k < chars.len() && (is_ascii_alnum(chars[k]) || chars[k] == '-' || chars[k] == '_' || chars[k] == '.') {
+        if chars[k] == '.' {
+            last_start = k + 1;
+        }
+        k += 1;
+    }
+    let mut m: usize = last_start;
+    while m < k {
+        if !is_ascii_alpha(chars[m]) {
+            return false;
+        }
+        m += 1;
+    }
+    true
+}
+
+/// 提取正文中的 @ 提及（保留重复与顺序），邮箱里的 @ 被排除。
+pub fn extract_mentions(text: &str) -> Vec<Mention> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut out: Vec<Mention> = Vec::new();
+    let mut i: usize = 0;
+    while i < chars.len() {
+        if chars[i] == '@' {
+            let mut j: usize = i + 1;
+            while j < chars.len() && is_mention_char(chars[j]) {
+                j += 1;
+            }
+            if j > i + 1 && !is_email_at(&chars, i) {
+                let name: String = chars[i + 1..j].iter().copied().collect();
+                out.push(Mention {
+                    raw: String::from("@") + &name,
+                    name,
+                });
+                i = j;
+            } else {
+                i += 1;
+            }
+        } else {
+            i += 1;
+        }
+    }
+    out
+}
+
+/// 只取昵称，去重保序（小写比较）。
+pub fn mention_names(text: &str) -> Vec<String> {
+    let mentions = extract_mentions(text);
+    let mut seen: Vec<String> = Vec::new();
+    let mut out: Vec<String> = Vec::new();
+    for m in mentions {
+        let key = m.name.to_lowercase();
+        if key.is_empty() {
+            continue;
+        }
+        if seen.iter().any(|s| *s == key) {
+            continue;
+        }
+        seen.push(key);
+        out.push(m.name);
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 日期与热力图
+// ---------------------------------------------------------------------------
+
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    let r = a % b;
+    if r != 0 && ((r < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+/// 毫秒时间戳 → 本地日期 "YYYY-MM-DD"。tz_offset_minutes 是东八区的 480。
+pub fn day_key(ts_ms: i64, tz_offset_minutes: i64) -> String {
+    let local = ts_ms + tz_offset_minutes * 60000;
+    let days = floor_div(local, 86400000);
+    let (year, month, day) = civil_from_days(days);
+    let mut out = String::new();
+    out.push_str(&year.to_string());
+    out.push('-');
+    out.push_str(&pad2(month));
+    out.push('-');
+    out.push_str(&pad2(day));
+    out
+}
+
+fn pad2(n: i64) -> String {
+    if n < 10 {
+        String::from("0") + &n.to_string()
+    } else {
+        n.to_string()
+    }
+}
+
+/// Howard Hinnant 的 civil_from_days 算法（纯整数，不依赖时区库）。
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let z = days + 719468;
+    let era = floor_div(if z >= 0 { z } else { z - 146096 }, 146097);
+    let doe = z - era * 146097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365;
+    let mut y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    if m <= 2 {
+        y += 1;
+    }
+    (y, m, d)
+}
+
+/// 每个自然日的笔记数，按日期倒序。
+pub fn count_by_day(memos: &[Memo], tz_offset_minutes: i64) -> Vec<(String, usize)> {
+    let mut days: Vec<String> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    for m in memos {
+        let key = day_key(m.created_at, tz_offset_minutes);
+        let mut found = false;
+        let mut i: usize = 0;
+        while i < days.len() {
+            if days[i] == key {
+                counts[i] += 1;
+                found = true;
+                break;
+            }
+            i += 1;
+        }
+        if !found {
+            days.push(key);
+            counts.push(1);
+        }
+    }
+    let mut idx: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < days.len() {
+        idx.push(i);
+        i += 1;
+    }
+    idx.sort_by(|a, b| days[*b].cmp(&days[*a]));
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for i in idx {
+        out.push((days[i].clone(), counts[i]));
+    }
+    out
+}
+
+/// 标签计数：按次数降序，同次数按名称升序。
+pub fn count_tags(memos: &[Memo]) -> Vec<(String, usize)> {
+    let mut names: Vec<String> = Vec::new();
+    let mut counts: Vec<usize> = Vec::new();
+    for m in memos {
+        for tag in &m.tags {
+            let mut found = false;
+            let mut i: usize = 0;
+            while i < names.len() {
+                if names[i] == *tag {
+                    counts[i] += 1;
+                    found = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !found {
+                names.push(tag.clone());
+                counts.push(1);
+            }
+        }
+    }
+    let mut idx: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < names.len() {
+        idx.push(i);
+        i += 1;
+    }
+    idx.sort_by(|a, b| {
+        counts[*b]
+            .cmp(&counts[*a])
+            .then_with(|| names[*a].cmp(&names[*b]))
+    });
+    let mut out: Vec<(String, usize)> = Vec::new();
+    for i in idx {
+        out.push((names[i].clone(), counts[i]));
+    }
+    out
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Stats {
+    pub memos: usize,
+    pub tags: usize,
+    pub days: usize,
+}
+
+pub fn stats(memos: &[Memo], tz_offset_minutes: i64) -> Stats {
+    let tag_list = count_tags(memos);
+    let day_list = count_by_day(memos, tz_offset_minutes);
+    Stats {
+        memos: memos.len(),
+        tags: tag_list.len(),
+        days: day_list.len(),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 互斥筛选（标签 / 某一天 / 搜索，后选覆盖先选）
+// ---------------------------------------------------------------------------
+
+/// 筛选维度互斥：一个值只能是一种，后选的自然覆盖先选的。
+#[derive(Debug, Clone)]
+pub enum Filter {
+    All,
+    Tag(String),
+    Day(String),
+    Search(String),
+}
+
+/// 返回命中的下标，保持输入顺序。
+pub fn filter_indexes(memos: &[Memo], filter: &Filter, tz_offset_minutes: i64) -> Vec<usize> {
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < memos.len() {
+        let m = &memos[i];
+        let keep = match filter {
+            Filter::All => true,
+            Filter::Tag(tag) => m.tags.iter().any(|t| *t == *tag),
+            Filter::Day(day) => day_key(m.created_at, tz_offset_minutes) == *day,
+            Filter::Search(query) => {
+                let needle = query.trim().to_lowercase();
+                if needle.is_empty() {
+                    true
+                } else {
+                    m.content.to_lowercase().contains(needle.as_str())
+                }
+            }
+        };
+        if keep {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 联系人（@ 下拉）
+// ---------------------------------------------------------------------------
+
+pub const MAX_CONTACT_ITEMS: usize = 20;
+
+#[derive(Debug, Clone)]
+pub struct Contact {
+    pub uid: String,
+    pub nickname: String,
+    pub remark: String,
+    pub link_type: u8,
+    /// 最后沟通时间，19 位微秒的字符串，字典序即时间序
+    pub last_active: String,
+}
+
+/// link_type → 关系文案（5 = 在职同事，不是「同事」）
+pub fn link_type_label(code: u8) -> String {
+    if code == 1 {
+        String::from("家人")
+    } else if code == 2 {
+        String::from("朋友")
+    } else if code == 3 {
+        String::from("前同事")
+    } else if code == 4 {
+        String::from("同学")
+    } else if code == 5 {
+        String::from("在职同事")
+    } else {
+        String::from("陌生人")
+    }
+}
+
+/// 昵称/备注 忽略大小写的子串匹配，空关键字返回全部。
+pub fn filter_contacts(contacts: &[Contact], query: &str) -> Vec<usize> {
+    let needle = query.trim().to_lowercase();
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < contacts.len() {
+        let c = &contacts[i];
+        let keep = needle.is_empty()
+            || c.nickname.to_lowercase().contains(needle.as_str())
+            || c.remark.to_lowercase().contains(needle.as_str());
+        if keep {
+            out.push(i);
+        }
+        i += 1;
+    }
+    out
+}
+
+/// 按最后沟通时间倒序（无时间的排在后面）。
+pub fn sort_contacts_by_last_active(contacts: &[Contact]) -> Vec<usize> {
+    let mut idx: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < contacts.len() {
+        idx.push(i);
+        i += 1;
+    }
+    idx.sort_by(|a, b| contacts[*b].last_active.cmp(&contacts[*a].last_active));
+    idx
+}
+
+/// 下拉最多显示 MAX_CONTACT_ITEMS 条。
+pub fn limit_indexes(len: usize, max: usize) -> Vec<usize> {
+    let n = if max < len { max } else { len };
+    let mut out: Vec<usize> = Vec::new();
+    let mut i: usize = 0;
+    while i < n {
+        out.push(i);
+        i += 1;
+    }
+    out
+}
+
+/// 一次 @ 的解析结果。uid 为空且 ambiguous=false 表示没有匹配到联系人。
+#[derive(Debug, Clone)]
+pub struct MentionTarget {
+    pub name: String,
+    pub uid: String,
+    pub ambiguous: bool,
+    pub candidate_count: usize,
+}
+
+/// 昵称 → 联系人。
+///
+/// 同名不同账号必须靠 UI 选择（picks：昵称小写 → uid）来定；没有 picks 时，
+/// 若唯一命中且「有真实关系」就用它，否则判歧义、调用方一条都不发。
+pub fn resolve_mentions(
+    names: &[String],
+    contacts: &[Contact],
+    picks: &[(String, String)],
+) -> Vec<MentionTarget> {
+    let mut out: Vec<MentionTarget> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
+    for name in names {
+        let key = name.to_lowercase();
+        if key.is_empty() || seen.iter().any(|s| *s == key) {
+            continue;
+        }
+        seen.push(key.clone());
+
+        let mut cands: Vec<usize> = Vec::new();
+        let mut i: usize = 0;
+        while i < contacts.len() {
+            let c = &contacts[i];
+            if !c.uid.is_empty()
+                && (c.nickname.to_lowercase() == key || c.remark.to_lowercase() == key)
+            {
+                let mut dup = false;
+                for j in &cands {
+                    if contacts[*j].uid == c.uid {
+                        dup = true;
+                    }
+                }
+                if !dup {
+                    cands.push(i);
+                }
+            }
+            i += 1;
+        }
+
+        let mut picked: Option<usize> = None;
+        for (k, uid) in picks {
+            if *k == key {
+                for j in &cands {
+                    if contacts[*j].uid == *uid {
+                        picked = Some(*j);
+                    }
+                }
+            }
+        }
+
+        if let Some(j) = picked {
+            out.push(MentionTarget {
+                name: name.clone(),
+                uid: contacts[j].uid.clone(),
+                ambiguous: false,
+                candidate_count: cands.len(),
+            });
+        } else if cands.len() == 1 {
+            let j = cands[0];
+            out.push(MentionTarget {
+                name: name.clone(),
+                uid: contacts[j].uid.clone(),
+                ambiguous: false,
+                candidate_count: 1,
+            });
+        } else if cands.len() > 1 {
+            let mut real: Vec<usize> = Vec::new();
+            for j in &cands {
+                if contacts[*j].link_type > 0 {
+                    real.push(*j);
+                }
+            }
+            if real.len() == 1 {
+                let j = real[0];
+                out.push(MentionTarget {
+                    name: name.clone(),
+                    uid: contacts[j].uid.clone(),
+                    ambiguous: false,
+                    candidate_count: cands.len(),
+                });
+            } else {
+                out.push(MentionTarget {
+                    name: name.clone(),
+                    uid: String::new(),
+                    ambiguous: true,
+                    candidate_count: cands.len(),
+                });
+            }
+        } else {
+            out.push(MentionTarget {
+                name: name.clone(),
+                uid: String::new(),
+                ambiguous: false,
+                candidate_count: 0,
+            });
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 文案（@ 通知与转发是两套，改一个不要带上另一个）
+// ---------------------------------------------------------------------------
+
+pub fn make_notify_text(sender: &str, text: &str, page_url: &str) -> String {
+    let from = if sender.trim().is_empty() {
+        "你的朋友"
+    } else {
+        sender.trim()
+    };
+    let mut out = String::from("【灵感笔记】");
+    out.push_str(from);
+    out.push_str(" 在灵感笔记 @了你：\n\n");
+    out.push_str(text);
+    let url = page_url.trim();
+    if !url.is_empty() {
+        out.push_str("\n\n查看完整笔记：");
+        out.push_str(url);
+    }
+    out
+}
+
+pub fn make_share_text(sender: &str, text: &str, page_url: &str) -> String {
+    let from = if sender.trim().is_empty() {
+        "我"
+    } else {
+        sender.trim()
+    };
+    let url = page_url.trim();
+    let mut tail = String::from("转发自");
+    tail.push_str(from);
+    tail.push_str("的灵感笔记");
+    if !url.is_empty() {
+        tail.push_str("，查看完整笔记：");
+        tail.push_str(url);
+    }
+    if text.trim().is_empty() {
+        tail
+    } else {
+        let mut out = String::from(text);
+        out.push_str("\n\n");
+        out.push_str(&tail);
+        out
+    }
+}
+
+/// HTML 转义（md.js 的 escapeHtml）
+pub fn escape_html(text: &str) -> String {
+    let mut out = String::new();
+    for c in text.chars() {
+        if c == '&' {
+            out.push_str("&amp;");
+        } else if c == '<' {
+            out.push_str("&lt;");
+        } else if c == '>' {
+            out.push_str("&gt;");
+        } else if c == '"' {
+            out.push_str("&quot;");
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+// ---------------------------------------------------------------------------
+// 测试（对齐桌面端 renderer/tags.js、qz/cli.js 的既有单测语义）
+// ---------------------------------------------------------------------------
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tags_basic_and_dedup() {
+        let tags = extract_tags("#工作 今天写了 #工作 和 #灵感-2 还有 #中文标签");
+        assert_eq!(tags.len(), 3);
+        assert_eq!(tags[0], "工作".to_string());
+        assert_eq!(tags[1], "灵感-2".to_string());
+        assert_eq!(tags[2], "中文标签".to_string());
+    }
+
+    #[test]
+    fn tags_accept_leading_digit() {
+        assert_eq!(extract_tags("版本 #123 是标签"), vec!["123"]);
+        assert_eq!(extract_tags("#6001测评网 上线"), vec!["6001测评网"]);
+        // 刻意的代价：日期也会成为标签
+        assert_eq!(extract_tags("会议 #2026-12-19 上午"), vec!["2026-12-19"]);
+    }
+
+    #[test]
+    fn tags_stop_at_punctuation() {
+        let tags = extract_tags("看 #日报，然后 #复盘。");
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[1], "复盘".to_string());
+    }
+
+    #[test]
+    fn mentions_allow_adjacent_text() {
+        let names = mention_names("讨论@Pitt 的稿子");
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0], "Pitt".to_string());
+    }
+
+    #[test]
+    fn mentions_exclude_email() {
+        let names = mention_names("发给 hlf@qzhuli.com 和 @李青蓝");
+        assert_eq!(names.len(), 1);
+        assert_eq!(names[0], "李青蓝".to_string());
+    }
+
+    #[test]
+    fn day_key_matches_local_date() {
+        // 2026-01-01 00:30 +08:00 = 2026-01-01T00:30+08:00
+        assert_eq!(day_key(1767198600000, 480), String::from("2026-01-01"));
+        // 同一时刻在 UTC 仍是前一天 16:30
+        assert_eq!(day_key(1767198600000, 0), String::from("2025-12-31"));
+    }
+
+    #[test]
+    fn filters_are_exclusive() {
+        let memos = vec![
+            Memo::new("a", 1767198600000, "#工作 第一条"),
+            Memo::new("b", 1767198600000, "#灵感 第二条"),
+            Memo::new("c", 1767371400000, "#工作 第三条"),
+        ];
+        let by_tag = filter_indexes(&memos, &Filter::Tag(String::from("工作")), 480);
+        assert_eq!(by_tag.len(), 2);
+        let by_day = filter_indexes(&memos, &Filter::Day(String::from("2026-01-01")), 480);
+        assert_eq!(by_day.len(), 2);
+        let by_search = filter_indexes(&memos, &Filter::Search(String::from("第三")), 480);
+        assert_eq!(by_search.len(), 1);
+        assert_eq!(by_search[0], 2);
+    }
+
+    #[test]
+    fn counts_by_day_desc() {
+        let memos = vec![
+            Memo::new("a", 1767198600000, "x"),
+            Memo::new("b", 1767198600000, "y"),
+            Memo::new("c", 1767371400000, "z"),
+        ];
+        let days = count_by_day(&memos, 480);
+        assert_eq!(days.len(), 2);
+        assert_eq!(days[0], (String::from("2026-01-03"), 1));
+        assert_eq!(days[1], (String::from("2026-01-01"), 2));
+    }
+
+    #[test]
+    fn contact_limit_is_twenty() {
+        let idx = limit_indexes(25, MAX_CONTACT_ITEMS);
+        assert_eq!(idx.len(), 20);
+        assert_eq!(idx[19], 19);
+    }
+
+    #[test]
+    fn contacts_filter_by_nickname_or_remark() {
+        let contacts = vec![
+            Contact {
+                uid: String::from("1"),
+                nickname: String::from("王晔"),
+                remark: String::from("客户"),
+                link_type: 2,
+                last_active: String::from("002"),
+            },
+            Contact {
+                uid: String::from("2"),
+                nickname: String::from("李青蓝"),
+                remark: String::from(""),
+                link_type: 5,
+                last_active: String::from("001"),
+            },
+        ];
+        assert_eq!(filter_contacts(&contacts, "客户").len(), 1);
+        assert_eq!(filter_contacts(&contacts, "李").len(), 1);
+        assert_eq!(filter_contacts(&contacts, "").len(), 2);
+        let sorted = sort_contacts_by_last_active(&contacts);
+        assert_eq!(sorted[0], 0);
+    }
+
+    #[test]
+    fn resolve_prefers_pick() {
+        let contacts = vec![
+            Contact {
+                uid: String::from("100"),
+                nickname: String::from("王晔"),
+                remark: String::from(""),
+                link_type: 0,
+                last_active: String::from("2"),
+            },
+            Contact {
+                uid: String::from("200"),
+                nickname: String::from("王晔"),
+                remark: String::from(""),
+                link_type: 2,
+                last_active: String::from("1"),
+            },
+        ];
+        let names = vec![String::from("王晔")];
+        let picked = resolve_mentions(&names, &contacts, &[(String::from("王晔"), String::from("100"))]);
+        assert_eq!(picked.len(), 1);
+        assert_eq!(picked[0].uid, String::from("100"));
+
+        // 无 picks 时唯一「有真实关系」的那个胜出
+        let auto = resolve_mentions(&names, &contacts, &[]);
+        assert_eq!(auto[0].uid, String::from("200"));
+
+        // 同名都无关系 → 判歧义，不发
+        let mut both_strangers = contacts.clone();
+        both_strangers[1].link_type = 0;
+        let amb = resolve_mentions(&names, &both_strangers, &[]);
+        assert_eq!(amb[0].ambiguous, true);
+        assert_eq!(amb[0].uid, String::new());
+    }
+
+    #[test]
+    fn notify_and_share_texts_differ() {
+        let notify = make_notify_text("张三", "正文", "https://x/1");
+        assert_eq!(
+            notify,
+            String::from("【灵感笔记】张三 在灵感笔记 @了你：\n\n正文\n\n查看完整笔记：https://x/1")
+        );
+        let share = make_share_text("张三", "正文", "https://x/1");
+        assert_eq!(
+            share,
+            String::from("正文\n\n转发自张三的灵感笔记，查看完整笔记：https://x/1")
+        );
+        assert_eq!(!share.contains("【灵感笔记】"), true);
+    }
+
+    #[test]
+    fn escape_html_escapes_specials() {
+        assert_eq!(
+            escape_html("<b>&\"</b>"),
+            String::from("&lt;b&gt;&amp;&quot;&lt;/b&gt;")
+        );
+    }
+
+    #[test]
+    fn parse_line_round_trip_escapes() {
+        let memo = match parse_memo_line("m1\t1767198600000\t第一行\\n#工作 第二行") {
+            Some(m) => m,
+            None => panic!("应当解析成功"),
+        };
+        assert_eq!(memo.id, String::from("m1"));
+        assert_eq!(memo.created_at, 1767198600000);
+        assert_eq!(memo.content, String::from("第一行\n#工作 第二行"));
+        assert_eq!(memo.tags.len(), 1);
+
+        assert!(parse_memo_line("缺时间戳").is_none());
+        assert!(parse_memo_line("m1\tabc\t正文").is_none());
+        assert!(parse_memo_line("m1\t123\t").is_some());
+    }
+}
