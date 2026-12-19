@@ -16,9 +16,9 @@
 // 字符集判定（严格对齐 JS 正则的字符类）
 // ---------------------------------------------------------------------------
 
-/// 标签名首字符：中文 / 字母 / 下划线（不能以数字开头）
+/// 标签名首字符：中文 / 字母 / 数字 / 下划线（2026-12-19 放宽，允许数字开头）
 fn is_tag_start(c: char) -> bool {
-    is_cjk(c) || is_ascii_alpha(c) || c == '_'
+    is_cjk(c) || is_ascii_alnum(c) || c == '_'
 }
 
 /// 标签名后续字符：中文 / 字母 / 数字 / 下划线 / 连字符
@@ -741,10 +741,11 @@ mod tests {
     }
 
     #[test]
-    fn tags_reject_leading_digit() {
-        let tags = extract_tags("#2月 和 #ok");
-        assert_eq!(tags.len(), 1);
-        assert_eq!(tags[0], "ok".to_string());
+    fn tags_accept_leading_digit() {
+        assert_eq!(extract_tags("版本 #123 是标签"), vec!["123"]);
+        assert_eq!(extract_tags("#6001测评网 上线"), vec!["6001测评网"]);
+        // 刻意的代价：日期也会成为标签
+        assert_eq!(extract_tags("会议 #2026-12-19 上午"), vec!["2026-12-19"]);
     }
 
     #[test]

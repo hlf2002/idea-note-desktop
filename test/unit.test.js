@@ -29,8 +29,11 @@ test('extractTags: 多个标签去重保序', () => {
   );
 });
 
-test('extractTags: 数字开头不提取', () => {
-  assert.deepStrictEqual(Tags.extractTags('版本 #123 不是标签'), []);
+test('extractTags: 数字开头也提取（2026-12-19 放宽首字符）', () => {
+  assert.deepStrictEqual(Tags.extractTags('版本 #123 是标签'), ['123']);
+  assert.deepStrictEqual(Tags.extractTags('#6001测评网 上线'), ['6001测评网']);
+  // 刻意的代价：日期也会成为标签（用户拍板接受）
+  assert.deepStrictEqual(Tags.extractTags('会议 #2026-12-19 上午'), ['2026-12-19']);
 });
 
 test('extractTags: 连字符标签', () => {
@@ -175,6 +178,16 @@ test('store: 创建时自动提取标签', async () => {
   await s.load();
   const m = await s.create('记录 #重要 的 #想法');
   assert.deepStrictEqual(m.tags, ['重要', '想法']);
+});
+
+test('store: 数字开头标签不丢（与服务端规则对齐，2026-12-19）', async () => {
+  const s = tmpStore();
+  await s.load();
+  const m = await s.create('上线 #6001测评网 复盘');
+  assert.deepStrictEqual(m.tags, ['6001测评网']);
+  // 编辑保存同样不能丢（这是 id=93 那条真实笔记的回归点）
+  const updated = await s.update(m.id, '上线 #6001测评网 复盘 #2026-12-19');
+  assert.deepStrictEqual(updated.tags, ['6001测评网', '2026-12-19']);
 });
 
 test('store: 更新内容与标签', async () => {

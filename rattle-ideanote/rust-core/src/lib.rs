@@ -17,16 +17,13 @@ fn is_cjk(c: char) -> bool {
     (0x4e00..=0x9fa5).contains(&n)
 }
 
-fn is_ascii_alpha(c: char) -> bool {
-    c.is_ascii_alphabetic()
-}
-
 fn is_ascii_alnum(c: char) -> bool {
     c.is_ascii_alphanumeric()
 }
 
 fn is_tag_start(c: char) -> bool {
-    is_cjk(c) || is_ascii_alpha(c) || c == '_'
+    // 2026-12-19 放宽：允许数字开头，与服务端提取规则对齐
+    is_cjk(c) || is_ascii_alnum(c) || c == '_'
 }
 
 fn is_tag_char(c: char) -> bool {
@@ -552,8 +549,11 @@ mod tests {
     }
 
     #[test]
-    fn tags_reject_leading_digit() {
-        assert_eq!(extract_tags("#2月 和 #ok"), vec!["ok"]);
+    fn tags_accept_leading_digit() {
+        assert_eq!(extract_tags("版本 #123 是标签"), vec!["123"]);
+        assert_eq!(extract_tags("#6001测评网 上线"), vec!["6001测评网"]);
+        // 刻意的代价：日期也会成为标签
+        assert_eq!(extract_tags("会议 #2026-12-19 上午"), vec!["2026-12-19"]);
     }
 
     #[test]
