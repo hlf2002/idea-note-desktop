@@ -31,6 +31,14 @@ const REFRESH_ROTATE_AHEAD_MS = 7 * 24 * 3600 * 1000;
 const REFRESH_TOKEN_TTL_MS = 90 * 24 * 3600 * 1000;
 /** 单请求超时 */
 const REQUEST_TIMEOUT_MS = 20000;
+/**
+ * refresh 单独用更长的超时：刷新是「一击定生死」的操作 —— 请求发出但响应没收到时，
+ * 平台侧很可能已经完成轮换，客户端手里的 refresh_token 即刻作废（下次再用 = 重放）。
+ * 宁可多等 10 秒，也尽量把结果拿到。
+ */
+const REFRESH_TIMEOUT_MS = 30000;
+/** refresh 超时后的静默期：期间不再发刷新请求（避免「发了没收到」反复发生） */
+const REFRESH_TIMEOUT_COOLDOWN_MS = 30 * 1000;
 
 class QzApiError extends Error {
   constructor(message, code, payload) {
@@ -62,11 +70,21 @@ class QzOpenApi {
     this.clientPin = opts.clientPin || '';
     this.fetchImpl = opts.fetchImpl || ((...a) => fetch(...a));
     this.onTokens = opts.onTokens || null;
+    // 跨实例同步：多入口（flomo-local / idea-note-local / 灵感笔记）可能各起一个进程，
+    // 共用同一 refresh_token。别的实例轮换后，自己手里的旧 token 再刷新会被平台判「重放」
+    // 并作废整个 token 族 —— 所以刷新前必须先读盘采纳最新一份。
+    this.reloadAuth = opts.reloadAuth || null;
+    // 凭证被平台明确判死后的隔离标志：置位后不再发任何 refresh 请求（防重试风暴），
+    // 直到用户重新授权（setAuth）才复位。
+    this._deadAuth = false;
+    this._refreshTimeoutUntil = 0;
     this.auth = null;
   }
 
-  /** 设置登录态；会补齐 expires_at（毫秒） */
+  /** 设置登录态；会补齐 expires_at（毫秒）。重新授权成功必须能解除「凭证已失效」隔离。 */
   setAuth(auth) {
+    this._deadAuth = false;
+    this._refreshTimeoutUntil = 0;
     if (!auth || !auth.access_token) {
       this.auth = null;
       return;
@@ -85,6 +103,18 @@ class QzOpenApi {
 
   get isAuthed() {
     return !!(this.auth && this.auth.access_token);
+  }
+
+  /** 凭证已被平台明确判死（需用户重新授权才能恢复）；此状态下不得再发 refresh 请求 */
+  get authExpired() {
+    return !!this._deadAuth;
+  }
+
+  /** 构造「凭证已失效」错误（统一话术，渲染层据此提示重新授权） */
+  _expiredError() {
+    const err = new QzApiError('登录凭证已失效，需要重新扫码授权', 401);
+    err.authExpired = true;
+    return err;
   }
 
   /** 公开的登录态快照（不含 token） */
@@ -151,10 +181,16 @@ class QzOpenApi {
    */
   async refresh() {
     if (!this.isAuthed) throw new QzApiError('未登录', 401);
+    // 已被判定失效：直接返回同一结论，不再打平台接口（否则每次业务请求都重试一遍，
+    // 日志里会出现成串 4000，还可能触发平台风控）
+    if (this._deadAuth) throw this._expiredError();
+    // 上次刷新超时（请求可能已到平台）：静默期内不再发请求，避免连续「发出未收到」
+    if (this._refreshTimeoutUntil && nowMs() < this._refreshTimeoutUntil) {
+      throw new QzApiError('登录凭证刷新超时，正在自动重试', -1);
+    }
     if (!this.auth.refresh_token) {
-      const err = new QzApiError('缺少 refresh_token，需要重新授权', 401);
-      err.authExpired = true;
-      throw err;
+      this._deadAuth = true;
+      throw this._expiredError();
     }
     // 并发互斥：多个调用者共享同一个在途刷新（keepAlive 与业务 ensureFresh 可能同时触发，
     // 平台对轮换前的旧 refresh_token 二次使用会报「重放」，第二个请求必失败）
@@ -164,9 +200,39 @@ class QzOpenApi {
     return this._refreshPromise;
   }
 
+  /**
+   * 刷新前采纳磁盘上的最新登录态：另一个实例（不同数据目录入口）可能刚轮换过 token，
+   * 继续用内存里的旧 refresh_token 会被平台判「重放」并作废整族 token。
+   * 只采纳「refresh_token 不同且更新」的那一份，避免把过期/损坏数据盖到内存。
+   */
+  _adoptDiskAuth() {
+    if (typeof this.reloadAuth !== 'function') return;
+    let disk = null;
+    try { disk = this.reloadAuth(); } catch (e) { return; }
+    if (!disk || !disk.access_token || !disk.refresh_token) return;
+    if (disk.refresh_token === this.auth.refresh_token) return;
+    const diskExpiry = Number(disk.expires_at) || 0;
+    const mineExpiry = Number(this.auth.expires_at) || 0;
+    if (diskExpiry > mineExpiry || diskExpiry === 0) {
+      console.log('[auth] 采纳磁盘上更新的登录态（其它实例已轮换 token）');
+      this.setAuth(disk);
+    }
+  }
+
   /** 实际执行 refresh 请求（由 refresh() 互斥保护，不单独调用） */
   async _doRefresh() {
-    const res = await this._rawRelay('POST', '/oauth/refresh', { refresh_token: this.auth.refresh_token });
+    this._adoptDiskAuth();
+    let res;
+    try {
+      res = await this._rawRelay('POST', '/oauth/refresh', { refresh_token: this.auth.refresh_token }, REFRESH_TIMEOUT_MS);
+    } catch (err) {
+      if (err && err.timeout) {
+        // 请求可能已到平台并完成轮换：记下静默期，等下次（30 秒后）再试；
+        // 这期间业务请求按「稍后自动重试」处理，不当成登录失效
+        this._refreshTimeoutUntil = nowMs() + REFRESH_TIMEOUT_COOLDOWN_MS;
+      }
+      throw err;
+    }
     let json = null;
     try {
       json = await res.json();
@@ -189,9 +255,10 @@ class QzOpenApi {
       return this.auth;
     }
     if (res.status === 401 && json && json.invalid) {
-      const err = new QzApiError('登录凭证已失效，需要重新扫码授权', 401, json);
-      err.authExpired = true;
-      throw err;
+      // 平台明确判死（含 HTTP 200 + code=4000「refresh_token 已失效/重放」）：
+      // 置隔离标志，之后不再重试；界面保持可用，只提示重新授权
+      this._deadAuth = true;
+      throw this._expiredError();
     }
     throw new QzApiError(
       '刷新登录凭证失败(HTTP ' + res.status + ')' + (json && json.message ? ': ' + json.message : ''),
@@ -207,6 +274,7 @@ class QzOpenApi {
    */
   async ensureFresh() {
     if (!this.isAuthed) throw new QzApiError('未登录', 401);
+    if (this._deadAuth) throw this._expiredError();
     const a = this.auth;
     const accessFresh = a.expires_at - nowMs() > REFRESH_AHEAD_MS;
     const refreshFresh = !a.refresh_expires_at || a.refresh_expires_at - nowMs() > REFRESH_ROTATE_AHEAD_MS;
@@ -257,21 +325,24 @@ class QzOpenApi {
     return h;
   }
 
-  async _rawRelay(method, path, body) {
+  async _rawRelay(method, path, body, timeoutMs) {
     const url = this.relayUrl + path;
     const init = { method, headers: this._relayHeaders(body !== undefined) };
     if (body !== undefined) init.body = JSON.stringify(body);
     const ctrl = new AbortController();
-    const timer = setTimeout(() => ctrl.abort(), REQUEST_TIMEOUT_MS);
+    const timer = setTimeout(() => ctrl.abort(), Number(timeoutMs) > 0 ? Number(timeoutMs) : REQUEST_TIMEOUT_MS);
     init.signal = ctrl.signal;
     try {
       return await this.fetchImpl(url, init);
     } catch (err) {
       const aborted = err && (err.name === 'AbortError' || err.code === 20);
-      throw new QzApiError(
+      const e = new QzApiError(
         aborted ? '登录服务响应超时，请检查网络后重试' : '无法连接登录服务: ' + ((err && err.message) || err),
         -1
       );
+      // 标记「超时」：refresh 侧据此进入静默期（见 REFRESH_TIMEOUT_COOLDOWN_MS）
+      if (aborted) e.timeout = true;
+      throw e;
     } finally {
       clearTimeout(timer);
     }

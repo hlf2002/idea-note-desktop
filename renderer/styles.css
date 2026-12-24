@@ -929,6 +929,10 @@ html, body {
 }
 .update-close:hover { background: #efe3c9; color: #5d4430; }
 
+/* 登录过期提示条：与更新条同款，但优先级更高（凭证失效时不能让更新条盖住入口） */
+.auth-bar { z-index: 260; border-color: #e3c9a8; background: #fdf4e6; }
+.auth-bar-ico { color: #c98a3c; }
+
 /* 侧边栏「检查更新」链接：下载进度后的关闭按钮 */
 .check-update-x {
   margin-left: 7px; cursor: pointer; font-size: 13px; line-height: 1;

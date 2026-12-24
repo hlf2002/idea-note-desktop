@@ -7,7 +7,7 @@
  */
 'use strict';
 
-const { app, BrowserWindow, Tray, Menu, globalShortcut, shell, nativeImage, screen } = require('electron');
+const { app, BrowserWindow, Tray, Menu, globalShortcut, shell, nativeImage, screen, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
 const { initApp } = require('./app-core');
@@ -17,6 +17,39 @@ const { registerWindowControls } = require('./window-controls');
 let mainWindow = null;
 let tray = null;
 let isQuitting = false;
+
+// ---- 单实例锁（2026-12-24 掉登录事故的根因修复）----
+// dev 版与安装版的 userData 是同一个目录（package.json name = idea-note-local），
+// 两个进程并存时各持一份 auth.json、共用同一个 refresh_token：
+// 同时发现 access_token 快过期 → 都发 refresh → 平台轮换后旧 token 立即失效，
+// 另一个进程再拿旧 token 刷新会被判「重放」→ 平台作废整个 token 族 → 用户被迫重新扫码。
+// 证据：12-19 15:15:22 与 15:15:41 两次启动仅隔 19 秒，且当天 07:31 安装版仍在常驻；
+// 服务器日志 `code=4000 refresh_token 已失效`。
+// 因此：只允许一个进程；第二个进程提示后退出，已有实例的窗口唤到前台。
+const gotSingleInstanceLock = app.requestSingleInstanceLock();
+if (!gotSingleInstanceLock) {
+  // ready 前也能用：告知原因，避免用户/开发者误以为「应用启动失败、代码没生效」
+  // IDEA_NOTE_NO_LOCK_DIALOG=1 供自动化验证跳过弹窗（模态框会阻塞进程，脚本无法收尾）
+  try {
+    if (process.env.IDEA_NOTE_NO_LOCK_DIALOG !== '1') {
+      dialog.showErrorBox(
+        '灵感笔记已在运行',
+        '另一个灵感笔记进程正在使用同一份登录数据。\n请先在托盘菜单里退出它，再启动这一个。\n（同时开两个会互相作废登录凭证，导致需要重新扫码）'
+      );
+    }
+  } catch (e) { /* 忽略：弹窗失败也要退出 */ }
+  app.quit();
+} else {
+  app.on('second-instance', () => {
+    // 用户重复启动：把已有窗口唤到前台（而不是再开一个进程）
+    if (!mainWindow || mainWindow.isDestroyed()) {
+      if (app.isReady()) createWindow();
+      return;
+    }
+    if (!mainWindow.isVisible()) mainWindow.show();
+    mainWindow.focus();
+  });
+}
 
 // 数据目录：userData 下集中存放
 const DATA_DIR = () => app.getPath('userData');
@@ -250,6 +283,8 @@ function registerGlobalShortcut() {
 
 // ---- 应用生命周期 ----
 app.whenReady().then(async () => {
+  // 没拿到单实例锁：本进程已在启动时 quit，绝不能再初始化数据/窗口（否则照样会并发刷新 token）
+  if (!gotSingleInstanceLock) return;
   migrateLegacyDataDir();
   // Windows/Linux：去掉系统菜单条（File/Edit/…）；macOS 保留默认菜单（Cmd+C/V/Q 依赖它）
   if (process.platform !== 'darwin') Menu.setApplicationMenu(null);

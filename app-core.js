@@ -78,7 +78,10 @@ function initApp({ authFile, cacheFile, legacyFile, dataDir, apiOverride, qzCliO
     appKey: QZ_APP_KEY,
     clientPin: RELAY_CLIENT_PIN,
     // token 轮换必须立即落盘：否则旧 refresh_token 已失效，会导致掉登录
-    onTokens: (auth) => persistAuth(auth)
+    onTokens: (auth) => persistAuth(auth),
+    // 刷新前先看磁盘：另一个入口（flomo-local / 灵感笔记 目录）可能已轮换过 token，
+    // 继续用内存里的旧 refresh_token 会被平台判「重放」并作废整族 token
+    reloadAuth: () => authStore.peekDisk()
   });
   if (loaded && !loaded.legacy && loaded.access_token) api.setAuth(loaded);
 
@@ -133,6 +136,12 @@ function initApp({ authFile, cacheFile, legacyFile, dataDir, apiOverride, qzCliO
     if (typeof api.probeAuth !== 'function') return { ok: !!api.isAuthed, reason: 'unsupported' };
     return api.probeAuth();
   });
+  // 登录态状态（不触发网络）：渲染层据此决定「主界面 + 重新授权提示条」还是登录页。
+  // expired=true 表示凭证已被平台判死、但本地登录态与缓存仍保留 —— 此时绝不显示登录页。
+  ipcMain.handle('auth:state', () => ({
+    authed: !!api.isAuthed,
+    expired: !!api.authExpired
+  }));
 
   // ---------- IPC 错误透传 ----------
   // Electron IPC 序列化错误时只保留 message（自定义 code 属性会丢失），

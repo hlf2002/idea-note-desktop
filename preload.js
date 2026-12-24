@@ -14,6 +14,8 @@ contextBridge.exposeInMainWorld('ideaNote', {
     start: () => ipcRenderer.invoke('auth:start'),
     cancel: () => ipcRenderer.invoke('auth:cancel'),
     probe: () => ipcRenderer.invoke('auth:probe'),
+    // 登录态快照（不触发网络）：{ authed, expired }
+    state: () => ipcRenderer.invoke('auth:state'),
     // 旧版内部接口登录态无法迁移时的提示（只返回一次 true）
     legacyNotice: () => ipcRenderer.invoke('auth:legacyNotice'),
     // 订阅登录事件：{ type: 'success'|'error'|'expired', message? }

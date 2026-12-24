@@ -75,6 +75,20 @@ class AuthStore {
     this.auth = null;
     try { fs.unlinkSync(this.filePath); } catch (err) { if (err.code !== 'ENOENT') throw err; }
   }
+
+  /**
+   * 只读磁盘上的登录态，不改内存。
+   * 用途：多入口（多个数据目录）共用同一份轮换 refresh_token 时，刷新前先看别的实例
+   * 是否已经写了更新的一份，避免用旧 token 触发平台「重放」判定。
+   * @returns {object|null}
+   */
+  peekDisk() {
+    try {
+      const data = JSON.parse(fs.readFileSync(this.filePath, 'utf8'));
+      if (data && typeof data === 'object' && data.q_uid && data.access_token) return data;
+    } catch (err) { /* 文件不存在/损坏：当作没有 */ }
+    return null;
+  }
 }
 
 module.exports = { AuthStore };

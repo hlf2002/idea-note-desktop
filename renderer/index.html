@@ -226,6 +226,18 @@
     </div>
   </div>
 
+  <!-- 登录过期提示条（凭证被平台判死时用：主界面/笔记保持可用，绝不踢回登录页） -->
+  <div id="auth-bar" class="update-bar auth-bar hidden">
+    <div class="update-bar-info">
+      <i class="fa-solid fa-key update-bar-ico auth-bar-ico"></i>
+      <span id="auth-bar-text" class="update-text">登录已过期，本地笔记仍可查看</span>
+    </div>
+    <div class="update-bar-actions">
+      <button id="auth-bar-action" class="update-action">重新授权</button>
+      <button id="auth-bar-close" class="update-close" title="稍后再说"><i class="fa-solid fa-xmark"></i></button>
+    </div>
+  </div>
+
   <!-- 轻提示 -->
   <div id="toast" class="toast hidden"></div>
 

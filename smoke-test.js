@@ -55,12 +55,18 @@ function makeMockApi() {
   let nextId = 100;
   // 测试用：让「其他设备新增」的笔记时间新于既有条目（默认用固定 now，排序会落在中间）
   let createTimeOverride = null;
+  // 测试用：模拟「凭证被平台判死」（掉登录治理回归闸门）
+  let expireMode = false;
   return {
     get isAuthed() { return !!auth; },
+    get authExpired() { return expireMode; },
+    setExpireMode(v) { expireMode = !!v; },
     setAuth(a) { auth = a; },
     setCreateTime(v) { createTimeOverride = v || null; },
     async startLogin() { return { state: 'st_smoke_1234567890', authorizeUrl: 'about:blank' }; },
     async pollLogin() {
+      // 失效治理场景：授权窗口保持等待，避免自动成功抢在断言之前把提示条收起
+      if (expireMode) return { status: 'pending' };
       return {
         status: 'ok',
         q_uid: 'q10001',
@@ -90,6 +96,11 @@ function makeMockApi() {
     startKeepAlive() {},
     stopKeepAlive() {},
     async listNotes({ page }) {
+      if (expireMode) {
+        const e = new Error('[AUTH] 登录凭证已失效，需要重新扫码授权');
+        e.code = 401;
+        throw e;
+      }
       if (page === 1) return { list: store.slice(), has_more: false };
       return { list: [], has_more: false };
     },
@@ -1386,6 +1397,53 @@ const QR_SAMPLE = [
     })()`);
     console.log('SMOKE_SHARE=' + JSON.stringify({ shareStep, shareCalls: cliState.shareCalls, convQueries: cliState.convQueries }));
 
+    // ---- 掉登录治理（2026-12-24 用户报「启动后竟然退出登录了」的回归闸门）----
+    // 凭证被平台判死时：主界面与笔记必须保住，绝不显示登录页；顶部提示条出现；
+    // 「重新授权」可用；重新授权成功后提示条自动收起。
+    mockApi.setExpireMode(true);
+    const authExpireStep = await win.webContents.executeJavaScript(`(async () => {
+      const out = {};
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      try {
+        const loginView = document.getElementById('login-view');
+        const appView = document.getElementById('app-view');
+        const authBar = document.getElementById('auth-bar');
+        const syncBtn = document.getElementById('sync-refresh');
+        out.cardsBefore = document.querySelectorAll('.memo-card').length;
+        out.barHiddenBefore = authBar.classList.contains('hidden');
+        // 连续两次同步失败 = 渲染层连续确认 2 次凭证失效（与真实链路同一条判定）
+        syncBtn.click();
+        await wait(600);
+        syncBtn.click();
+        await wait(800);
+        out.loginStillHidden = loginView.classList.contains('hidden');
+        out.appStillVisible = !appView.classList.contains('hidden');
+        out.authBarShown = !authBar.classList.contains('hidden');
+        out.authBarText = (document.getElementById('auth-bar-text').textContent || '');
+        out.cardsAfter = document.querySelectorAll('.memo-card').length;
+        out.barZIndex = parseInt(getComputedStyle(authBar).zIndex, 10) || 0;
+        // 「重新授权」必须能再次发起授权（打开授权窗口），且提示条保持
+        document.getElementById('auth-bar-action').click();
+        await wait(400);
+        out.reauthClicked = true;
+        out.barStillShownAfterReauth = !authBar.classList.contains('hidden');
+      } catch (e) { out.err = String((e && e.message) || e); }
+      return out;
+    })()`);
+    console.log('SMOKE_AUTH_EXPIRE=' + JSON.stringify(authExpireStep));
+
+    // 重新授权成功（主进程推 success 事件）：提示条收起、笔记恢复
+    mockApi.setExpireMode(false);
+    win.webContents.send('auth:event', { type: 'success' });
+    await new Promise((r) => setTimeout(r, 1200));
+    const authRecovered = await win.webContents.executeJavaScript(`(() => ({
+      barHidden: document.getElementById('auth-bar').classList.contains('hidden'),
+      loginHidden: document.getElementById('login-view').classList.contains('hidden'),
+      appVisible: !document.getElementById('app-view').classList.contains('hidden'),
+      cards: document.querySelectorAll('.memo-card').length
+    }))()`);
+    console.log('SMOKE_AUTH_RECOVERED=' + JSON.stringify(authRecovered));
+
     const image = await win.webContents.capturePage();
     fs.writeFileSync(path.join(__dirname, 'screenshot.png'), image.toPNG());
 
@@ -1628,6 +1686,18 @@ const QR_SAMPLE = [
         && shareStep.avatars[0].imgCount === 1
         && shareStep.avatars[0].textVisible === false
         && shareStep.avatars.slice(1).every((a) => a.imgCount === 0 && a.textVisible === true),
+      // 掉登录治理（2026-12-24 用户报「启动后竟然退出登录了」）：凭证判死也绝不踢回登录页
+      c141: !authExpireStep.err && authExpireStep.cardsBefore >= 1 && authExpireStep.barHiddenBefore === true,
+      c142: authExpireStep.loginStillHidden === true && authExpireStep.appStillVisible === true,
+      c143: authExpireStep.authBarShown === true
+        && authExpireStep.cardsAfter === authExpireStep.cardsBefore   // 笔记一张都不能少
+        && authExpireStep.barZIndex >= 250
+        && /登录已过期/.test(String(authExpireStep.authBarText || '')),
+      c144: authExpireStep.reauthClicked === true
+        && authExpireStep.barStillShownAfterReauth === true
+        && authRecovered.barHidden === true                            // 重新授权成功：提示条收起
+        && authRecovered.loginHidden === true && authRecovered.appVisible === true
+        && authRecovered.cards === authExpireStep.cardsBefore,
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
     if (failed.length) console.log('SMOKE_FAILED=' + JSON.stringify(failed));

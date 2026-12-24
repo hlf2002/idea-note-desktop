@@ -187,6 +187,72 @@ test('refresh: 并发调用共享失败结果，失败后下次可重试', async
   assert.strictEqual(n, 2);
 });
 
+// ---------- 掉登录治理（2026-12-24 事故：refresh_token 被判失效后反复重试 + 被踢回登录页） ----------
+test('refresh: 平台判死一次后进入隔离，不再重复发请求', async () => {
+  const { api, calls } = makeApi(() => res({ code: 1, invalid: true, message: 'refresh_token 已失效' }, 401));
+  api.setAuth(AUTH);
+  await assert.rejects(() => api.refresh(), (err) => err.authExpired === true);
+  assert.strictEqual(api.authExpired, true, '判死后必须置隔离标志');
+  assert.strictEqual(calls.length, 1);
+  // 之后每个业务请求/keepAlive 都会再要一次 token：必须不再打平台（否则日志成串 4000、可能触发风控）
+  await assert.rejects(() => api.refresh(), (err) => err.authExpired === true);
+  await assert.rejects(() => api.ensureFresh(), (err) => err.authExpired === true);
+  assert.strictEqual(calls.length, 1, '隔离期内绝不能再发 refresh 请求');
+});
+
+test('refresh: 重新授权（setAuth）后解除隔离', async () => {
+  let dead = true;
+  const { api, calls } = makeApi(() => (dead
+    ? res({ code: 1, invalid: true }, 401)
+    : res({ code: 0, data: { access_token: 'ou_2', refresh_token: 'or_2', expires_in: 7200 } })));
+  api.setAuth(AUTH);
+  await assert.rejects(() => api.refresh(), (err) => err.authExpired === true);
+  assert.strictEqual(api.authExpired, true);
+  dead = false;
+  api.setAuth({ ...AUTH, access_token: 'ou_1b', refresh_token: 'or_1b', expires_at: Date.now() + 60 * 1000 });
+  assert.strictEqual(api.authExpired, false, '扫码重新授权后必须能恢复正常刷新');
+  const a = await api.refresh();
+  assert.strictEqual(a.access_token, 'ou_2');
+  assert.strictEqual(calls.length, 2);
+});
+
+test('refresh: 刷新前采纳磁盘上更新的 refresh_token（多实例并发防重放）', async () => {
+  const { api, calls } = makeApi(() => res({ code: 0, data: { access_token: 'ou_3', refresh_token: 'or_3', expires_in: 7200 } }), {
+    // 另一个实例已经轮换过：磁盘上的 token 比内存新
+    reloadAuth: () => ({
+      ...AUTH,
+      access_token: 'ou_disk',
+      refresh_token: 'or_disk',
+      expires_at: AUTH.expires_at + 60 * 60 * 1000
+    })
+  });
+  api.setAuth({ ...AUTH, expires_at: Date.now() + 60 * 1000 });
+  await api.refresh();
+  assert.strictEqual(calls[0].body.refresh_token, 'or_disk', '必须用磁盘上的最新 refresh_token，旧 token 会被判重放');
+});
+
+test('refresh: 磁盘 token 更旧时不被采纳（防止过期数据盖掉内存）', async () => {
+  const { api, calls } = makeApi(() => res({ code: 0, data: { access_token: 'ou_4', refresh_token: 'or_4', expires_in: 7200 } }), {
+    reloadAuth: () => ({ ...AUTH, refresh_token: 'or_old', expires_at: Date.now() - 1000 })
+  });
+  api.setAuth({ ...AUTH, expires_at: Date.now() + 60 * 1000 });
+  await api.refresh();
+  assert.strictEqual(calls[0].body.refresh_token, 'or_1');
+});
+
+test('refresh: 超时后进入 30s 静默期，不再立刻重试（发出未收到最易造成轮换丢失）', async () => {
+  const { api, calls } = makeApi(() => {
+    const err = new Error('aborted');
+    err.name = 'AbortError';
+    throw err;
+  });
+  api.setAuth(AUTH);
+  await assert.rejects(() => api.refresh(), /超时/);
+  await assert.rejects(() => api.refresh(), (err) => err.authExpired !== true);
+  assert.strictEqual(calls.length, 1, '静默期内不得重复请求');
+  assert.strictEqual(api.authExpired, false, '超时属于瞬时故障，绝不能判成登录失效');
+});
+
 test('acceptLoginResult: 平台不返回 refresh_expires_in → 兜底 90 天', async () => {
   const { api } = makeApi(() => res({}));
   await api.acceptLoginResult({

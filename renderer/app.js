@@ -31,6 +31,8 @@
     composer: null,
     composerImages: []   // 顶部输入框待发送图片：[{ key, imageId, fileName, status, error }]
   };
+  // 凭证被平台判死但本地登录态仍保留（主界面继续可用，只提示重新授权）
+  let authExpiredState = false;
 
   // @ 下拉里用户实际选中的账号：昵称小写 → uid。
   // 正文只保存「@昵称」文本，同名不同 Q助理账号时（用户实报：选的是「王晔（朋友）」，
@@ -105,7 +107,11 @@
     updateText: $('#update-text'),
     updateProgress: $('#update-progress'),
     updateAction: $('#update-action'),
-    updateClose: $('#update-close')
+    updateClose: $('#update-close'),
+    authBar: $('#auth-bar'),
+    authBarText: $('#auth-bar-text'),
+    authBarAction: $('#auth-bar-action'),
+    authBarClose: $('#auth-bar-close')
   };
 
   // ---------- 工具 ----------
@@ -167,6 +173,35 @@
     else el.userAvatar.removeAttribute('src');
   }
 
+  // ---------- 登录过期：保持主界面，绝不把人踢回登录页 ----------
+  // 平台 refresh_token 可能被判失效（过期/重放），此时本地登录态与缓存都还在。
+  // 用户诉求是「永远不要退出登录」：能恢复就静默恢复，恢复不了也必须让笔记继续可读，
+  // 只在顶部提示 + 打开授权窗口，扫码一下即恢复（不丢界面、不丢数据）。
+  function showAuthBar(text) {
+    if (!el.authBar) return;
+    if (text) el.authBarText.textContent = text;
+    el.authBar.classList.remove('hidden');
+  }
+
+  function hideAuthBar() {
+    if (el.authBar) el.authBar.classList.add('hidden');
+  }
+
+  function enterAuthExpired(message) {
+    if (authExpiredState) return;   // 只进入一次，避免反复 toast/开窗
+    authExpiredState = true;
+    cancelAuthRetry();              // 自动重试无意义（主进程已隔离，不再打接口）
+    showAuthBar('登录已过期，本地笔记仍可查看 · 点「重新授权」扫码恢复');
+    showToast(message || '登录已过期，本地笔记不受影响。请扫码重新授权恢复同步', 6000);
+    startQr();                      // 直接打开授权窗口，扫码即恢复
+  }
+
+  function exitAuthExpired() {
+    if (!authExpiredState) return;
+    authExpiredState = false;
+    hideAuthBar();
+  }
+
   // ---------- 扫码登录（Q助理开放平台 OAuth，内嵌授权窗口） ----------
   // 轮询已移到主进程（app-core），渲染层只负责触发与展示状态
   function stopPolling() {
@@ -201,6 +236,7 @@
   window.ideaNote.auth.onEvent(async (ev) => {
     if (!ev || !ev.type) return;
     if (ev.type === 'success') {
+      exitAuthExpired();   // 重新授权成功：收起「登录已过期」提示条
       setLoginStatus('登录成功！', 'success');
       const user = await window.ideaNote.auth.get();
       if (user) {
@@ -1451,15 +1487,15 @@
   }
 
   function handleSyncError(err, fallback) {
+    // 已进入「需要重新授权」状态：不再重复提示、不再排队重试，等用户扫码（提示条常驻）
+    if (authExpiredState && isAuthError(err)) return;
     if (isAuthError(err)) {
       if (isAuthExpired(err)) {
         authExpiredStreak += 1;
-        // 连续 2 次确认凭证已失效：重试无意义，引导重新扫码登录
+        // 连续 2 次确认凭证已失效：重试无意义，转「主界面 + 提示重新授权」，
+        // 绝不 showLogin（那会把正在看的笔记整页藏掉，用户观感就是「被登出了」）
         if (authExpiredStreak >= 2) {
-          cancelAuthRetry();
-          showToast('登录状态已失效，请重新扫码登录');
-          showLogin();
-          startQr();
+          enterAuthExpired('登录状态已失效，请扫码重新授权（本地笔记不受影响）');
           return;
         }
         showToast('同步暂时中断，正在自动恢复…');
@@ -1930,6 +1966,9 @@
       if (updateShownVersion) updateDismissedVersion = updateShownVersion;
       hideUpdateBar();
     });
+    // 登录过期提示条：重新授权 / 稍后再说（本地笔记继续可读）
+    if (el.authBarAction) el.authBarAction.addEventListener('click', () => { startQr(); });
+    if (el.authBarClose) el.authBarClose.addEventListener('click', () => { hideAuthBar(); });
 
     // 全局快捷键/托盘唤起
     window.ideaNote.app.onFocusInput(() => {
@@ -2536,6 +2575,12 @@
 
     if (user) {
       showApp(user);
+      // 登录态还在但凭证已被平台判死（上次运行末尾失效）：直接进「主界面 + 重新授权」，
+      // 不要走 wait→失败→重试→登出那条路，更不要显示登录页把笔记藏掉
+      try {
+        const st = await window.ideaNote.auth.state();
+        if (st && st.expired) enterAuthExpired('登录已过期，请扫码重新授权（本地笔记不受影响）');
+      } catch (e) { /* 旧版本无此 IPC：忽略 */ }
       await loadData(true);
       checkLegacy();
     } else {
