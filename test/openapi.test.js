@@ -283,6 +283,26 @@ test('ensureFresh: refresh 窗口不足 7 天 → 主动滚动续期', async () 
   assert.strictEqual(a.access_token, 'ou_new');
 });
 
+test('ensureFresh({force:true}): token 都新鲜也强制续期一次（用户要求每次启动都续期）', async () => {
+  const { api, calls } = makeApi(() => res({
+    code: 0,
+    data: { access_token: 'ou_force', refresh_token: 'or_force', expires_in: 7200, refresh_expires_in: 7776000, q_uid: 'q_1' }
+  }));
+  api.setAuth({ ...AUTH, expires_at: Date.now() + 2 * 3600 * 1000, refresh_expires_at: Date.now() + 89 * 24 * 3600 * 1000 });
+  const a = await api.ensureFresh({ force: true });
+  assert.strictEqual(calls.length, 1, 'force 必须真的发一次刷新请求');
+  assert.strictEqual(calls[0].url, RELAY + '/oauth/refresh');
+  assert.strictEqual(a.refresh_token, 'or_force', 'refresh_token 90 天窗口每次启动重新起算');
+});
+
+test('ensureFresh({force:true}): 凭证已判死时不再发请求，仍返回失效结论', async () => {
+  const { api, calls } = makeApi(() => res({ code: 1, invalid: true }, 401));
+  api.setAuth(AUTH);
+  await assert.rejects(() => api.ensureFresh({ force: true }), (err) => err.authExpired === true);
+  await assert.rejects(() => api.ensureFresh({ force: true }), (err) => err.authExpired === true);
+  assert.strictEqual(calls.length, 1, '隔离后 force 也不得绕过');
+});
+
 test('probeAuth: 未登录 / 链路失败区分原因', async () => {
   const { api } = makeApi(() => { throw new Error('net'); });
   assert.deepStrictEqual(await api.probeAuth(), { ok: false, reason: 'no_auth' });

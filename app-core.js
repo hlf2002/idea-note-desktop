@@ -563,9 +563,10 @@ function initApp({ authFile, cacheFile, legacyFile, dataDir, apiOverride, qzCliO
 
   // 后台保鲜：每 30 分钟检查，access_token 快过期或 refresh_token 需滚动时自动续期
   if (typeof api.startKeepAlive === 'function') api.startKeepAlive();
-  // 启动即尝试续期一次（失败不影响使用，界面按缓存展示，绝不因此登出）
+  // 启动即强制续期一次（用户 2026-12-24 要求「每次启动都自动续期，不要剩 7 天才续」）：
+  // refresh_token 的 90 天窗口每次启动都重新起算；失败不影响使用，界面按缓存展示，绝不因此登出
   if (api.isAuthed && typeof api.ensureFresh === 'function') {
-    api.ensureFresh().catch((err) => console.warn('[auth] 启动续期失败: ' + (err && err.message)));
+    api.ensureFresh({ force: true }).catch((err) => console.warn('[auth] 启动续期失败: ' + (err && err.message)));
   }
 
   return { authStore, api, sync, registerAuthIpc, cancelLogin, cancelQzLogin, backfillRemoteMedia };

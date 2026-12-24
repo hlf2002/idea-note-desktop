@@ -269,12 +269,14 @@ class QzOpenApi {
 
   /**
    * 保证 access_token 新鲜：
-   *  - 剩余不足 5 分钟 → 刷新
-   *  - refresh_token 剩余不足 7 天 → 主动滚动续期
+   *  - 默认：access 剩余不足 5 分钟 → 刷新；refresh_token 剩余不足 7 天 → 主动滚动续期
+   *  - opts.force：无条件刷新一次（启动时用，用户 2026-12-24 要求「每次启动都续期」）。
+   *    好处是 refresh_token 的 90 天窗口每次启动都重新起算，只要开过应用就不会到期。
    */
-  async ensureFresh() {
+  async ensureFresh(opts = {}) {
     if (!this.isAuthed) throw new QzApiError('未登录', 401);
     if (this._deadAuth) throw this._expiredError();
+    if (opts && opts.force) return this.refresh();
     const a = this.auth;
     const accessFresh = a.expires_at - nowMs() > REFRESH_AHEAD_MS;
     const refreshFresh = !a.refresh_expires_at || a.refresh_expires_at - nowMs() > REFRESH_ROTATE_AHEAD_MS;
