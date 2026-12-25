@@ -7,6 +7,13 @@
  */
 'use strict';
 
+// ---- 输出断管兜底（必须早于任何 require/console 调用）----
+// dev 版常驻托盘后，启动它的终端/父进程被关掉 → process.stdout 写不通，
+// 此后任何 console.log 都抛 `Error: write EPIPE`，未捕获即杀死主进程
+// （2026-12-25 用户报「灵感笔记崩溃了」，堆栈落在 app-core.js mirrorAuthFile 的 console.log）。
+// 日志写不出去绝不能崩应用，详见 qz/console-guard.js 头注释与 test/console-guard.test.js。
+require('./qz/console-guard').installConsoleGuard();
+
 const { app, BrowserWindow, Tray, Menu, globalShortcut, shell, nativeImage, screen, dialog } = require('electron');
 const path = require('path');
 const fs = require('fs');
