@@ -22,6 +22,8 @@ const { QzOpenApi } = require('./qz/openapi');
 const { IdeaSync } = require('./qz/sync');
 const { MediaStore, validateImage } = require('./qz/media');
 const { RemoteMediaStore, pairImageUrls } = require('./qz/media-remote');
+// 输入框草稿：未发送内容本地保留，重启自动回显（QFlow 需求 2026-12-27）
+const { DraftStore, draftFilePath } = require('./qz/draft-store');
 const { QzCli } = require('./qz/cli');
 const { publishNotePage, unpublishNotePages } = require('./qz/notes-page');
 const {
@@ -96,6 +98,8 @@ function initApp({ authFile, cacheFile, legacyFile, dataDir, apiOverride, qzCliO
   const remoteMediaStore = new RemoteMediaStore({
     file: path.join(baseDir, 'media-remote.json')
   });
+  // 顶部输入框草稿：用户写了没发送的内容留在本机，重启后回显（发送成功/手动清空即删除）
+  const draftStore = new DraftStore({ file: draftFilePath(baseDir) });
   // 本机 qz CLI（@ 提及通知用；spawn 子进程，不可用时不阻塞发布）
   // appPath 用于探测应用捆绑的 qzhuliCLI（asar 内 dist/cmd.js，ELECTRON_RUN_AS_NODE 运行）；
   // 开发态（npm start / smoke）app.getAppPath() 即项目根，node --test 不加载本模块。
@@ -470,6 +474,27 @@ function initApp({ authFile, cacheFile, legacyFile, dataDir, apiOverride, qzCliO
   // ---------- 其它 ----------
   ipcMain.handle('app:getDataPath', () => path.join(dataDir, 'idea-cache.json'));
   ipcMain.handle('app:openDataPath', () => shell.openPath(dataDir));
+
+  // 顶部输入框草稿：未发送内容本地保留（重启回显 / 发送成功清除）
+  // 草稿是尽力而为的辅助能力 —— 读写失败只记日志并返回 ok:false，绝不能打断输入或启动
+  ipcMain.handle('draft:get', () => ({ text: draftStore.load() }));
+  ipcMain.handle('draft:set', (_e, text) => {
+    try {
+      return { ok: true, saved: draftStore.save(typeof text === 'string' ? text : '') };
+    } catch (err) {
+      console.warn('[idea-note-local] 草稿保存失败: ' + ((err && err.message) || err));
+      return { ok: false };
+    }
+  });
+  ipcMain.handle('draft:clear', () => {
+    try {
+      draftStore.clear();
+      return { ok: true };
+    } catch (err) {
+      console.warn('[idea-note-local] 草稿清理失败: ' + ((err && err.message) || err));
+      return { ok: false };
+    }
+  });
 
   // 桌面小组件：把某条笔记推送到桌面小组件（写入 widget.json，原生宿主 App 监听后刷新 WidgetKit）
   ipcMain.handle('widget:push', (_e, memo) => {

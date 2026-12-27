@@ -76,6 +76,12 @@ contextBridge.exposeInMainWorld('ideaNote', {
       ipcRenderer.on('app:focus-input', () => cb());
     }
   },
+  // 顶部输入框草稿：未发送内容本地保留，重启回显；发送成功/手动清空后清除
+  draft: {
+    get: () => ipcRenderer.invoke('draft:get'),
+    set: (text) => ipcRenderer.invoke('draft:set', text),
+    clear: () => ipcRenderer.invoke('draft:clear')
+  },
   // 自动化升级
   updater: {
     getInfo: () => ipcRenderer.invoke('updater:getInfo'),

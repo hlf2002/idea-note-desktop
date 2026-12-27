@@ -29,7 +29,8 @@
     pollTimer: null,
     pollSceneId: null,
     composer: null,
-    composerImages: []   // 顶部输入框待发送图片：[{ key, imageId, fileName, status, error }]
+    composerImages: [],  // 顶部输入框待发送图片：[{ key, imageId, fileName, status, error }]
+    draftTimer: null     // 草稿保存防抖定时器（未发送内容本地保留）
   };
   // 凭证被平台判死但本地登录态仍保留（主界面继续可用，只提示重新授权）
   let authExpiredState = false;
@@ -1586,8 +1587,12 @@
     el.composer.addEventListener('keydown', (e) => {
       if (e.key === 'Escape' && !e.isComposing) {
         state.composer.clear();
+        clearDraft(); // Esc 清空输入 = 用户主动丢弃草稿
       }
     });
+    // 草稿：输入即防抖落盘（未发送内容本地保留）；失焦时把待写的内容补存一次
+    el.composer.addEventListener('input', scheduleDraftSave);
+    el.composer.addEventListener('blur', () => { if (state.draftTimer) flushDraft(); });
     el.composerSend.addEventListener('click', async () => { await saveMemo(); });
     // 输入区附件条：上传中 → 缩略图；可逐张移除
     renderComposerImages();
@@ -2440,6 +2445,57 @@
     }
   }
 
+  // ---------- 顶部输入框草稿（未发送内容本地保留，重启回显） ----------
+  // 用户要求（2026-12-27）：写了但没发送的笔记，哪怕关掉软件，下次打开仍要显示在输入框里；
+  // 发送成功后必须清掉，避免再次打开误回显已发布内容。
+  // 落盘在主进程 DraftStore（<userData>/composer-draft.json），渲染层只负责防抖调度与回填。
+  const DRAFT_SAVE_DELAY_MS = 400;
+
+  function composerText() {
+    if (!state.composer) return '';
+    try { return state.composer.value(); } catch (e) { return ''; }
+  }
+
+  /** 立即落盘（清定时器）：发送成功后、失焦、清空时调用 */
+  function flushDraft() {
+    if (state.draftTimer) { clearTimeout(state.draftTimer); state.draftTimer = null; }
+    if (!state.composer) return;
+    try {
+      const p = window.ideaNote.draft.set(composerText());
+      if (p && p.catch) p.catch(() => {});
+    } catch (e) { /* 草稿尽力而为：写失败不能打断输入 */ }
+  }
+
+  function scheduleDraftSave() {
+    if (state.draftTimer) clearTimeout(state.draftTimer);
+    // 防抖：连续输入只在停顿后写一次盘
+    state.draftTimer = setTimeout(() => { state.draftTimer = null; flushDraft(); }, DRAFT_SAVE_DELAY_MS);
+  }
+
+  function clearDraft() {
+    if (state.draftTimer) { clearTimeout(state.draftTimer); state.draftTimer = null; }
+    try {
+      const p = window.ideaNote.draft.clear();
+      if (p && p.catch) p.catch(() => {});
+    } catch (e) { /* noop */ }
+  }
+
+  /** 启动回填：只在输入框为空时回填，绝不覆盖本次已输入的内容 */
+  async function restoreDraft() {
+    if (!state.composer) return;
+    let text = '';
+    try {
+      const r = await window.ideaNote.draft.get();
+      text = r && typeof r.text === 'string' ? r.text : '';
+    } catch (e) {
+      return; // 读不到就当没有草稿
+    }
+    if (!text) return;
+    if (composerText().trim()) return;
+    // setValue 只回填内容、不派发 input 事件 —— 联想下拉不得因为回填而自动弹出
+    state.composer.setValue(text);
+  }
+
   async function saveMemo() {
     if (state.view === 'trash') return; // 回收站视图下输入区已隐藏，防御
     const val = state.composer.value();
@@ -2453,6 +2509,7 @@
       const memo = await window.ideaNote.sync.create(val, uploadedImageIds(state.composerImages));
       state.composer.clear();
       clearComposerImages();
+      clearDraft(); // 发送成功：清掉本地草稿，避免下次打开误回显
       upsertLocal(memo);
       // 标签视图下发无标签（或不含当前标签）的笔记：该笔记在当前视图被过滤不可见，
       // 自动跳回「全部笔记」并定位到新笔记（新笔记按时间排序恒为列表第一条 → 回到顶部即可）
@@ -2559,6 +2616,7 @@
     initWindowControls();
     initWindowResizeGrips();
     bindEvents();
+    await restoreDraft(); // 未发送的草稿回填输入框（重启后不丢内容）
     initUpdaterUi();
     initQzLoginUi();
     await refreshMediaIndex(); // 本地图片映射：决定卡片能否显示本机缩略图

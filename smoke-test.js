@@ -1469,6 +1469,56 @@ const QR_SAMPLE = [
     const mediaFileBytes = mediaFileOnDisk ? fs.statSync(path.join(tmpDir, 'media', uploadedName)).size : -1;
     console.log('SMOKE_MEDIA=' + JSON.stringify({ uploadedName, mediaFileOnDisk, mediaFileBytes }));
 
+    // ---- 输入框草稿（QFlow 需求 2026-12-27）：未发送内容本地保留、重启回显、清空后删除 ----
+    // 真实链路：渲染层打字 → 400ms 防抖 → IPC → 主进程 DraftStore 落盘；
+    // webContents.reload() 让 init 重新跑，等价于「关掉软件再打开」验证回填。
+    const draftFile = path.join(tmpDir, 'composer-draft.json');
+    const DRAFT_TEXT = '冒烟草稿 #草稿标签 @测试联系人';
+    const draftTyped = await win.webContents.executeJavaScript(`(async () => {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const out = {};
+      try {
+        const c = document.getElementById('composer');
+        // 清场：Esc（用户清空路径）+ 直接清 DOM，确保输入框里只有本条草稿
+        c.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await wait(150);
+        c.innerHTML = '';
+        c.focus();
+        document.execCommand('insertText', false, ${JSON.stringify(DRAFT_TEXT)});
+        await wait(900); // 防抖 400ms + IPC 落盘余量
+        out.composerText = c.textContent || '';
+      } catch (e) { out.err = String((e && e.message) || e); }
+      return out;
+    })()`);
+    const draftOnDisk = fs.existsSync(draftFile) ? JSON.parse(fs.readFileSync(draftFile, 'utf8')) : null;
+    console.log('SMOKE_DRAFT_TYPED=' + JSON.stringify({ typed: draftTyped, onDisk: draftOnDisk && draftOnDisk.text }));
+
+    const draftReloaded = await new Promise((resolve) => {
+      win.webContents.once('did-finish-load', () => resolve(true));
+      win.webContents.reload();
+    });
+    const draftRestored = await win.webContents.executeJavaScript(`(async () => {
+      const wait = (ms) => new Promise((r) => setTimeout(r, ms));
+      const out = { reloaded: ${draftReloaded} };
+      try {
+        const c = document.getElementById('composer');
+        // 回填走异步 IPC：轮询到正文出现为止（最多 5s），不写死等待
+        for (let i = 0; i < 20; i += 1) {
+          if ((c.textContent || '').indexOf(${JSON.stringify(DRAFT_TEXT)}) !== -1) break;
+          await wait(250);
+        }
+        out.text = c.textContent || '';
+        // 回填不得自动弹联想下拉（setValue 不派发 input 事件）
+        out.suggestOpen = document.querySelectorAll('.tag-suggest:not(.hidden)').length;
+        c.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));
+        await wait(700);
+        out.textAfterEsc = c.textContent || '';
+      } catch (e) { out.err = String((e && e.message) || e); }
+      return out;
+    })()`);
+    const draftExistsAfterEsc = fs.existsSync(draftFile);
+    console.log('SMOKE_DRAFT_RESTORED=' + JSON.stringify({ restored: draftRestored, existsAfterEsc: draftExistsAfterEsc }));
+
     // 逐条断言（失败时打印具体项，便于定位；以前一条大表达式只看得到 SMOKE_PASS=false）
     const checks = {
       c01: result.loginHidden,
@@ -1698,6 +1748,12 @@ const QR_SAMPLE = [
         && authRecovered.barHidden === true                            // 重新授权成功：提示条收起
         && authRecovered.loginHidden === true && authRecovered.appVisible === true
         && authRecovered.cards === authExpireStep.cardsBefore,
+      // 输入框草稿（QFlow 需求 2026-12-27）：未发送内容本地保留、重启回显、清空后删除
+      c145: !draftTyped.err && String(draftTyped.composerText || '').indexOf(DRAFT_TEXT) !== -1,
+      c146: !!(draftOnDisk && draftOnDisk.text === DRAFT_TEXT),        // 防抖后已真实落盘且逐字一致
+      c147: !draftRestored.err && String(draftRestored.text || '').indexOf(DRAFT_TEXT) !== -1, // 重启回显
+      c148: draftRestored.suggestOpen === 0,                           // 回填不自动弹联想下拉
+      c149: draftExistsAfterEsc === false && draftRestored.textAfterEsc === '', // Esc 清空输入=丢弃草稿
     };
     const failed = Object.keys(checks).filter((k) => !checks[k]);
     if (failed.length) console.log('SMOKE_FAILED=' + JSON.stringify(failed));
